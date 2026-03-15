@@ -1,0 +1,134 @@
+load("//bazel:yacl.bzl", "yacl_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+COMMON_SRCS = [
+    "PSO/pso.h",
+    "PSO/pso.cc",
+    "GMW/config.h",
+    "GMW/Defines.h",
+    "GMW/Circuit.h",
+    "GMW/Circuit.cpp",
+    "GMW/Gmw.h",
+    "GMW/Gmw.cpp",
+    "GMW/SilentTripleGen.h",
+    "GMW/SilentTripleGen.cpp",
+    "main.cc",
+    "coproto_asio_globals.h",
+    "debug_logging.h",
+    "local_comm_stats.h",
+    "protocol.cc",
+    "oprf.h",
+    "ote.h",
+    "peqt.h",
+    "protocol.h",
+    "securejoin_oc_compat.h",
+    "ssoprf.h",
+    "volePSI/Defines.h",
+    "volePSI/Paxos.h",
+    "volePSI/PaxosImpl.h",
+    "volePSI/PxUtil.h",
+    "volePSI/RsOprf.h",
+    "volePSI/RsOprf.cpp",
+    "volePSI/SimpleIndex.h",
+    "volePSI/SimpleIndex.cpp",
+]
+
+COMMON_DEPS = [
+    "//examples/linerpsu/okvs:baxos",
+    "//examples/linerpsu/okvs:galois128",
+    "//examples/bandokvs:bandokvs_lib",
+    "//yacl/base:byte_container_view",
+    "//yacl/base:dynamic_bitset",
+    "//yacl/base:exception",
+    "//yacl/base:int128",
+    "//yacl/crypto/hash:blake3",
+    "//yacl/crypto/hash:hash_utils",
+    "//yacl/crypto/rand:rand",
+    "//yacl/kernel/algorithms:base_ot",
+    "//yacl/kernel/algorithms:kos_ote",
+    "//yacl/kernel/algorithms:softspoken_ote",
+    "//yacl/link:context",
+    "//yacl/link:factory",
+    "//yacl/utils:parallel",
+] + select({
+    "@bazel_tools//src/conditions:linux_x86_64": [
+        "@simplest_ot//:simplest_ot_x86_asm",
+    ],
+    "//conditions:default": [
+        "@simplest_ot//:simplest_ot_portable",
+    ],
+})
+
+COMMON_COPTS = [
+    "-O3",
+    "-std=c++20",
+    "-Wno-error=unused-parameter",
+    "-fopenmp",
+    "-maes",
+    "-mbmi2",
+    "-mpclmul",
+    "-msse4.1",
+    "-mavx",
+    "-mavx2",
+    "-mavx512f",
+    "-I/usr/local/include/secureJoin",
+    "-I/usr/local/include/securejoin/out/libOTe/thirdparty",
+    "-I/usr/local/include/secure-join/out/libOTe/thirdparty",
+]
+
+COMMON_LINKOPTS = [
+    "-fopenmp",
+    "-Wl,-u,sender_genS",
+    "-Wl,-u,sender_keygen",
+    "-Wl,-u,receiver_maketable",
+    "-Wl,-u,receiver_procS",
+    "-Wl,-u,receiver_rsgen",
+    "-Wl,-u,receiver_keygen",
+    "-L/usr/local/lib",
+    "-Wl,--start-group",
+    "-lsecureJoin",
+    "-llibOTe",
+    "-lcryptoTools",
+    "-lmacoro",
+    "-lcoproto",
+    "-Wl,--end-group",
+    "-lssl",
+    "-lcrypto",
+    "-lsodium",
+    "-ldl",
+    "-lboost_system",
+    "-lboost_thread",
+    "-lpthread",
+]
+
+yacl_cc_binary(
+    name = "onemalpsu_sender",
+    srcs = COMMON_SRCS,
+    deps = COMMON_DEPS,
+    defines = [
+        "LIBDIVIDE_AVX2",
+        "ONEMALPSU_ROLE=0",
+        "COPROTO_ENABLE_BOOST",
+    ],
+    copts = COMMON_COPTS,
+    linkopts = COMMON_LINKOPTS,
+)
+
+yacl_cc_binary(
+    name = "onemalpsu_receiver",
+    srcs = COMMON_SRCS,
+    deps = COMMON_DEPS,
+    defines = [
+        "LIBDIVIDE_AVX2",
+        "ONEMALPSU_ROLE=1",
+        "COPROTO_ENABLE_BOOST",
+    ],
+    copts = COMMON_COPTS,
+    linkopts = COMMON_LINKOPTS,
+)
+
+alias(
+    name = "onemalpsu",
+    actual = ":onemalpsu_sender",
+)

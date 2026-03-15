@@ -1,0 +1,389 @@
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <future>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "coproto/Socket/AsioSocket.h"
+#include "coproto/coproto.h"
+#include "examples/onemalpsu/GMW/Circuit.h"
+#include "examples/onemalpsu/GMW/Gmw.h"
+#include "examples/onemalpsu/coproto_asio_globals.h"
+#include "examples/onemalpsu/debug_logging.h"
+#include "examples/onemalpsu/local_comm_stats.h"
+#include "yacl/base/byte_container_view.h"
+#include "yacl/base/exception.h"
+#include "yacl/base/int128.h"
+#include "yacl/link/context.h"
+#include "yacl/utils/parallel.h"
+
+namespace examples::onemalpsu::peqt {
+
+using Block = uint128_t;
+
+inline void PeqtDebugLog(const std::string& message) {
+  debug::LogKv("peqt", message);
+}
+
+inline void SendAsyncBytes(const std::shared_ptr<yacl::link::Context>& ctx,
+                           int dst_rank, const std::string& tag,
+                           const void* data, size_t nbytes) {
+  ctx->SendAsync(dst_rank, yacl::ByteContainerView(data, nbytes), tag);
+}
+
+inline std::vector<uint8_t> RecvBytes(
+    const std::shared_ptr<yacl::link::Context>& ctx, int src_rank,
+    const std::string& tag) {
+  auto buf = ctx->Recv(src_rank, tag);
+  std::vector<uint8_t> out(buf.size());
+  if (!out.empty()) {
+    std::memcpy(out.data(), buf.data(), buf.size());
+  }
+  return out;
+}
+
+inline void SendU64(const std::shared_ptr<yacl::link::Context>& ctx,
+                    int dst_rank, const std::string& tag, uint64_t v) {
+  SendAsyncBytes(ctx, dst_rank, tag, &v, sizeof(v));
+}
+
+inline uint64_t RecvU64(const std::shared_ptr<yacl::link::Context>& ctx,
+                        int src_rank, const std::string& tag) {
+  auto bytes = RecvBytes(ctx, src_rank, tag);
+  YACL_ENFORCE(bytes.size() == sizeof(uint64_t), "RecvU64 size mismatch");
+  uint64_t v = 0;
+  std::memcpy(&v, bytes.data(), sizeof(v));
+  return v;
+}
+
+struct ParsedPeqtAddress {
+  std::string host;
+  uint16_t port = 0;
+};
+
+inline ParsedPeqtAddress ParsePeqtAddress(const std::string& address) {
+  const auto pos = address.rfind(':');
+  YACL_ENFORCE(pos != std::string::npos,
+               "peqt address must be host:port, got={}", address);
+  ParsedPeqtAddress parsed;
+  parsed.host = address.substr(0, pos);
+  const auto port_str = address.substr(pos + 1);
+  int port = 0;
+  try {
+    port = std::stoi(port_str);
+  } catch (const std::exception&) {
+    YACL_THROW("invalid peqt port in address: {}", address);
+  }
+  YACL_ENFORCE(port > 0 && port <= 65535, "invalid peqt port={}", port);
+  parsed.port = static_cast<uint16_t>(port);
+  return parsed;
+}
+
+inline std::string PeqtBaseAddress() {
+  if (const char* env = std::getenv("ONEMALPSU_PEQT_ADDRESS")) {
+    return std::string(env);
+  }
+  return "127.0.0.1:13005";
+}
+
+inline std::string MakePeqtBatchAddress(size_t batch_idx) {
+  auto parsed = ParsePeqtAddress(PeqtBaseAddress());
+  const uint32_t port =
+      static_cast<uint32_t>(parsed.port) + static_cast<uint32_t>(batch_idx);
+  YACL_ENFORCE(port <= 65535,
+               "peqt batch port overflow, base={}, batch_idx={}",
+               PeqtBaseAddress(), batch_idx);
+  std::ostringstream oss;
+  oss << parsed.host << ":" << port;
+  return oss.str();
+}
+
+inline coproto::AsioSocket ConnectPeqtSocket(const std::string& address,
+                                             bool server) {
+  {
+    std::ostringstream oss;
+    oss << "connect socket start address=" << address << ", server=" << server;
+    PeqtDebugLog(oss.str());
+  }
+  if (server) {
+    auto sock = coproto::asioConnect(address, true);
+    PeqtDebugLog("connect socket done address=" + address + ", server=1");
+    return sock;
+  }
+
+  constexpr int kMaxRetry = 200;
+  for (int attempt = 0; attempt < kMaxRetry; ++attempt) {
+    try {
+      auto sock = coproto::asioConnect(address, false);
+      std::ostringstream oss;
+      oss << "connect socket done address=" << address << ", server=0"
+          << ", attempts=" << (attempt + 1);
+      PeqtDebugLog(oss.str());
+      return sock;
+    } catch (const std::exception& e) {
+      if (attempt == 0 || (attempt + 1) % 20 == 0) {
+        std::ostringstream oss;
+        oss << "connect socket retry address=" << address
+            << ", next_attempt=" << (attempt + 2)
+            << ", error=" << e.what();
+        PeqtDebugLog(oss.str());
+      }
+      if (attempt + 1 == kMaxRetry) {
+        throw;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+  YACL_THROW("failed to connect peqt socket: {}", address);
+}
+
+inline size_t GmwThreadCount() {
+  static const size_t thread_count = [] {
+    if (const char* env = std::getenv("ONEMALPSU_PEQT_GMW_THREADS")) {
+      char* end = nullptr;
+      auto parsed = std::strtoull(env, &end, 10);
+      if (end != env && *end == '\0' && parsed > 0) {
+        return static_cast<size_t>(parsed);
+      }
+    }
+    return static_cast<size_t>(1);
+  }();
+  return thread_count;
+}
+
+inline size_t PeqtBatchItemCount() {
+  static const size_t batch_items = [] {
+    if (const char* env = std::getenv("ONEMALPSU_PEQT_BATCH_ITEMS")) {
+      char* end = nullptr;
+      auto parsed = std::strtoull(env, &end, 10);
+      if (end != env && *end == '\0' && parsed > 0) {
+        return static_cast<size_t>(parsed);
+      }
+    }
+    return static_cast<size_t>(1) << 17;
+  }();
+  return batch_items;
+}
+
+inline size_t PeqtParallelBatchCount() {
+  static const size_t parallel_batches = [] {
+    if (const char* env = std::getenv("ONEMALPSU_PEQT_PARALLEL_BATCHES")) {
+      char* end = nullptr;
+      auto parsed = std::strtoull(env, &end, 10);
+      if (end != env && *end == '\0' && parsed > 0) {
+        return static_cast<size_t>(parsed);
+      }
+    }
+    const auto hc = std::thread::hardware_concurrency();
+    if (hc > 0) {
+      return static_cast<size_t>(hc);
+    }
+    return static_cast<size_t>(4);
+  }();
+  return parallel_batches;
+}
+
+inline size_t GmwTripleBatchSize() {
+  static const size_t batch_size = [] {
+    if (const char* env = std::getenv("ONEMALPSU_PEQT_GMW_TRIPLE_BATCH")) {
+      char* end = nullptr;
+      auto parsed = std::strtoull(env, &end, 10);
+      if (end != env && *end == '\0' && parsed > 0) {
+        return static_cast<size_t>(parsed);
+      }
+    }
+    return static_cast<size_t>(1) << 20;
+  }();
+  return batch_size;
+}
+
+inline volePSI::Matrix<volePSI::u8> MakeInputMatrix(const uint128_t* my_vec,
+                                                    size_t n,
+                                                    size_t bit_width) {
+  const size_t num_bytes = (bit_width + 7) / 8;
+  volePSI::Matrix<volePSI::u8> input;
+  input.resize(n, num_bytes);
+  if (input.size() != 0) {
+    std::memset(input.data(), 0, input.size() * sizeof(volePSI::u8));
+  }
+
+  yacl::parallel_for(0, n, [&](int64_t begin, int64_t end) {
+    for (int64_t idx = begin; idx < end; ++idx) {
+      auto row = input[static_cast<size_t>(idx)];
+      std::memcpy(row.data(), &my_vec[idx], num_bytes);
+      if ((bit_width & 7U) != 0U) {
+        row[num_bytes - 1] &=
+            static_cast<uint8_t>((1U << (bit_width & 7U)) - 1U);
+      }
+    }
+  });
+  return input;
+}
+
+inline void FlushLocalSocket(coproto::Socket& sock) {
+  coproto::sync_wait(sock.flush());
+}
+
+inline std::vector<bool> EqU128BatchGmw(
+    int rank, const uint128_t* my_vec, size_t n, size_t bit_width,
+    const std::string& tag_prefix, size_t batch_idx) {
+  if (n == 0) {
+    return {};
+  }
+  YACL_ENFORCE(bit_width > 0 && bit_width <= 128,
+               "bit_width must be in [1, 128], got={}", bit_width);
+  const std::string address = MakePeqtBatchAddress(batch_idx);
+
+  {
+    std::ostringstream oss;
+    oss << "batch start tag=" << tag_prefix << ", rank=" << rank << ", n=" << n
+        << ", bit_width=" << bit_width
+        << ", address=" << address
+        << ", gmw_threads=" << GmwThreadCount()
+        << ", triple_batch=" << GmwTripleBatchSize();
+    PeqtDebugLog(oss.str());
+  }
+
+  auto sock = ConnectPeqtSocket(address, rank == 1);
+  auto input = MakeInputMatrix(my_vec, n, bit_width);
+  auto cir = volePSI::isZeroCircuit(bit_width);
+
+  volePSI::Gmw gmw;
+  gmw.init(n, cir, GmwThreadCount(), rank,
+           rank == 0 ? oc::ZeroBlock : oc::OneBlock);
+  gmw.setInput(0, input);
+
+  PeqtDebugLog("batch generateTriple start tag=" + tag_prefix);
+  coproto::sync_wait(
+      gmw.generateTriple(GmwTripleBatchSize(), GmwThreadCount(), sock));
+  PeqtDebugLog("batch generateTriple done tag=" + tag_prefix);
+  FlushLocalSocket(sock);
+
+  PeqtDebugLog("batch run start tag=" + tag_prefix);
+  coproto::sync_wait(gmw.run(sock));
+  PeqtDebugLog("batch run done tag=" + tag_prefix);
+  FlushLocalSocket(sock);
+  local_comm_stats::Record(rank, sock);
+
+  volePSI::Matrix<volePSI::u8> out;
+  out.resize(n, 1);
+  gmw.getOutput(0, out);
+
+  std::vector<bool> eq_share(n, false);
+  for (size_t i = 0; i < n; ++i) {
+    eq_share[i] = static_cast<bool>(out[i][0] & 1U);
+  }
+  {
+    std::ostringstream oss;
+    oss << "batch done tag=" << tag_prefix << ", rank=" << rank << ", n=" << n;
+    PeqtDebugLog(oss.str());
+  }
+  return eq_share;
+}
+
+inline std::vector<bool> EqU128Vec2PCPreRot(
+    const std::shared_ptr<yacl::link::Context>& ctx, int rank,
+    const std::vector<uint128_t>& my_vec, size_t bit_width,
+    const std::string& tag_prefix) {
+  const uint64_t my_n = static_cast<uint64_t>(my_vec.size());
+  const int peer = 1 - rank;
+  {
+    std::ostringstream oss;
+    oss << "party start tag=" << tag_prefix << ", rank=" << rank
+        << ", n=" << my_vec.size() << ", bit_width=" << bit_width;
+    PeqtDebugLog(oss.str());
+  }
+  if (rank == 0) {
+    PeqtDebugLog("party size sync send tag=" + tag_prefix + ", dir=0->1");
+    SendU64(ctx, peer, tag_prefix + "_n01", my_n);
+    YACL_ENFORCE(RecvU64(ctx, peer, tag_prefix + "_n10") == my_n,
+                 "Size mismatch");
+  } else {
+    PeqtDebugLog("party size sync send tag=" + tag_prefix + ", dir=1->0");
+    SendU64(ctx, peer, tag_prefix + "_n10", my_n);
+    YACL_ENFORCE(RecvU64(ctx, peer, tag_prefix + "_n01") == my_n,
+                 "Size mismatch");
+  }
+  PeqtDebugLog("party size sync done tag=" + tag_prefix);
+
+  const size_t n = my_vec.size();
+  if (n == 0) {
+    return {};
+  }
+  YACL_ENFORCE(bit_width > 0 && bit_width <= 128,
+               "bit_width must be in [1, 128], got={}", bit_width);
+
+  const size_t batch_items = std::max<size_t>(1, PeqtBatchItemCount());
+  const size_t batch_count = (n + batch_items - 1) / batch_items;
+  const size_t parallel_batches =
+      std::min(batch_count, std::max<size_t>(1, PeqtParallelBatchCount()));
+
+  {
+    std::ostringstream oss;
+    oss << "party batches tag=" << tag_prefix << ", batch_items="
+        << batch_items << ", batch_count=" << batch_count
+        << ", parallel_batches=" << parallel_batches;
+    PeqtDebugLog(oss.str());
+  }
+
+  std::vector<bool> eq_share(n, false);
+  std::vector<std::future<std::vector<bool>>> inflight(batch_count);
+  size_t launched = 0;
+  size_t completed = 0;
+
+  while (completed < batch_count) {
+    while (launched < batch_count &&
+           (launched - completed) < parallel_batches) {
+      const size_t batch_idx = launched++;
+      const size_t offset = batch_idx * batch_items;
+      const size_t batch_n = std::min(batch_items, n - offset);
+      {
+        std::ostringstream oss;
+        oss << "party launch batch_idx=" << batch_idx << ", offset=" << offset
+            << ", batch_n=" << batch_n;
+        PeqtDebugLog(oss.str());
+      }
+      inflight[batch_idx] = std::async(
+          std::launch::async,
+          [&, batch_idx, offset, batch_n]() -> std::vector<bool> {
+            return EqU128BatchGmw(
+                rank, my_vec.data() + offset, batch_n, bit_width,
+                tag_prefix + "_GMW_B" + std::to_string(batch_idx), batch_idx);
+          });
+    }
+
+    const size_t batch_idx = completed++;
+    const size_t offset = batch_idx * batch_items;
+    auto batch_share = inflight[batch_idx].get();
+    for (size_t i = 0; i < batch_share.size(); ++i) {
+      eq_share[offset + i] = batch_share[i];
+    }
+    {
+      std::ostringstream oss;
+      oss << "party complete batch_idx=" << batch_idx
+          << ", batch_share=" << batch_share.size();
+      PeqtDebugLog(oss.str());
+    }
+  }
+
+  PeqtDebugLog("party done tag=" + tag_prefix);
+  return eq_share;
+}
+
+inline std::vector<bool> Party(const std::shared_ptr<yacl::link::Context>& ctx,
+                               const std::vector<uint128_t>& a_vec,
+                               size_t bit_width) {
+  return EqU128Vec2PCPreRot(ctx, ctx->Rank(), a_vec, bit_width,
+                            "ONEMALPSU_PEQT");
+}
+
+}  
