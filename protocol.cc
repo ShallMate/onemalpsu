@@ -21,8 +21,8 @@
 #endif
 
 #include "absl/types/span.h"
-#include "examples/linerpsu/okvs/baxos.h"
-#include "examples/bandokvs/band_okvs.h"
+#include "examples/onemalpsu/okvs/baxos.h"
+#include "examples/onemalpsu/bandokvs/band_okvs.h"
 #include "examples/onemalpsu/debug_logging.h"
 #include "examples/onemalpsu/local_comm_stats.h"
 #include "examples/onemalpsu/oprf.h"

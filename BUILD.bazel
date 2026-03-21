@@ -35,9 +35,8 @@ COMMON_SRCS = [
 ]
 
 COMMON_DEPS = [
-    "//examples/linerpsu/okvs:baxos",
-    "//examples/linerpsu/okvs:galois128",
-    "//examples/bandokvs:bandokvs_lib",
+    "//examples/onemalpsu/okvs:baxos",
+    "//examples/onemalpsu/bandokvs:bandokvs_lib",
     "//yacl/base:byte_container_view",
     "//yacl/base:dynamic_bitset",
     "//yacl/base:exception",
