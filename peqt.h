@@ -212,9 +212,6 @@ inline volePSI::Matrix<volePSI::u8> MakeInputMatrix(const uint128_t* my_vec,
   const size_t num_bytes = (bit_width + 7) / 8;
   volePSI::Matrix<volePSI::u8> input;
   input.resize(n, num_bytes);
-  if (input.size() != 0) {
-    std::memset(input.data(), 0, input.size() * sizeof(volePSI::u8));
-  }
 
   yacl::parallel_for(0, n, [&](int64_t begin, int64_t end) {
     for (int64_t idx = begin; idx < end; ++idx) {
@@ -233,11 +230,11 @@ inline void FlushLocalSocket(coproto::Socket& sock) {
   coproto::sync_wait(sock.flush());
 }
 
-inline std::vector<bool> EqU128BatchGmw(
-    int rank, const uint128_t* my_vec, size_t n, size_t bit_width,
-    const std::string& tag_prefix, size_t batch_idx) {
+inline void EqU128BatchGmw(int rank, const uint128_t* my_vec, size_t n,
+                           size_t bit_width, const std::string& tag_prefix,
+                           size_t batch_idx, uint8_t* eq_share_out) {
   if (n == 0) {
-    return {};
+    return;
   }
   YACL_ENFORCE(bit_width > 0 && bit_width <= 128,
                "bit_width must be in [1, 128], got={}", bit_width);
@@ -278,19 +275,17 @@ inline std::vector<bool> EqU128BatchGmw(
   out.resize(n, 1);
   gmw.getOutput(0, out);
 
-  std::vector<bool> eq_share(n, false);
   for (size_t i = 0; i < n; ++i) {
-    eq_share[i] = static_cast<bool>(out[i][0] & 1U);
+    eq_share_out[i] = static_cast<uint8_t>(out[i][0] & 1U);
   }
   {
     std::ostringstream oss;
     oss << "batch done tag=" << tag_prefix << ", rank=" << rank << ", n=" << n;
     PeqtDebugLog(oss.str());
   }
-  return eq_share;
 }
 
-inline std::vector<bool> EqU128Vec2PCPreRot(
+inline std::vector<uint8_t> EqU128Vec2PCPreRot(
     const std::shared_ptr<yacl::link::Context>& ctx, int rank,
     const std::vector<uint128_t>& my_vec, size_t bit_width,
     const std::string& tag_prefix) {
@@ -335,8 +330,8 @@ inline std::vector<bool> EqU128Vec2PCPreRot(
     PeqtDebugLog(oss.str());
   }
 
-  std::vector<bool> eq_share(n, false);
-  std::vector<std::future<std::vector<bool>>> inflight(batch_count);
+  std::vector<uint8_t> eq_share(n, 0);
+  std::vector<std::future<void>> inflight(batch_count);
   size_t launched = 0;
   size_t completed = 0;
 
@@ -352,25 +347,24 @@ inline std::vector<bool> EqU128Vec2PCPreRot(
             << ", batch_n=" << batch_n;
         PeqtDebugLog(oss.str());
       }
-      inflight[batch_idx] = std::async(
-          std::launch::async,
-          [&, batch_idx, offset, batch_n]() -> std::vector<bool> {
-            return EqU128BatchGmw(
-                rank, my_vec.data() + offset, batch_n, bit_width,
-                tag_prefix + "_GMW_B" + std::to_string(batch_idx), batch_idx);
-          });
+      inflight[batch_idx] = std::async(std::launch::async,
+                                       [&, batch_idx, offset, batch_n]() {
+                                         EqU128BatchGmw(
+                                             rank, my_vec.data() + offset, batch_n,
+                                             bit_width,
+                                             tag_prefix + "_GMW_B" +
+                                                 std::to_string(batch_idx),
+                                             batch_idx, eq_share.data() + offset);
+                                       });
     }
 
     const size_t batch_idx = completed++;
-    const size_t offset = batch_idx * batch_items;
-    auto batch_share = inflight[batch_idx].get();
-    for (size_t i = 0; i < batch_share.size(); ++i) {
-      eq_share[offset + i] = batch_share[i];
-    }
+    inflight[batch_idx].get();
     {
       std::ostringstream oss;
       oss << "party complete batch_idx=" << batch_idx
-          << ", batch_share=" << batch_share.size();
+          << ", batch_share="
+          << std::min(batch_items, n - batch_idx * batch_items);
       PeqtDebugLog(oss.str());
     }
   }
@@ -379,9 +373,9 @@ inline std::vector<bool> EqU128Vec2PCPreRot(
   return eq_share;
 }
 
-inline std::vector<bool> Party(const std::shared_ptr<yacl::link::Context>& ctx,
-                               const std::vector<uint128_t>& a_vec,
-                               size_t bit_width) {
+inline std::vector<uint8_t> Party(const std::shared_ptr<yacl::link::Context>& ctx,
+                                  const std::vector<uint128_t>& a_vec,
+                                  size_t bit_width) {
   return EqU128Vec2PCPreRot(ctx, ctx->Rank(), a_vec, bit_width,
                             "ONEMALPSU_PEQT");
 }

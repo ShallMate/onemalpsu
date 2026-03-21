@@ -29,6 +29,7 @@ constexpr char kRank0Address[] = "127.0.0.1:13001";
 constexpr char kRank1Address[] = "127.0.0.1:13002";
 constexpr char kSsoprfAddress[] = "127.0.0.1:13003";
 constexpr char kOprfAddress[] = "127.0.0.1:13004";
+constexpr char kOteAddress[] = "127.0.0.1:13006";
 constexpr char kDemoSsmqrpmtShareTag[] = "onemalpsu_demo_ssmqrpmt_share";
 constexpr char kDemoPsoSecretShareTag[] = "onemalpsu_demo_pso_secret_share";
 
@@ -50,6 +51,8 @@ struct DemoConfig {
   size_t receiver_size = kDefaultReceiverSize;
   size_t party_threads = kDefaultPartyThreads;
   size_t intersection = kDefaultIntersection;
+  examples::onemalpsu::OteBackend ote_backend =
+      examples::onemalpsu::OteBackend::kKos;
 };
 
 DemoConfig gConfig;
@@ -117,6 +120,20 @@ const char* DemoProtocolName(DemoProtocol protocol) {
   return "unknown";
 }
 
+examples::onemalpsu::OteBackend ParseOteBackendValue(std::string value) {
+  std::transform(value.begin(), value.end(), value.begin(),
+                 [](unsigned char ch) {
+                   return static_cast<char>(std::tolower(ch));
+                 });
+  if (value == "kos") {
+    return examples::onemalpsu::OteBackend::kKos;
+  }
+  if (value == "silent") {
+    return examples::onemalpsu::OteBackend::kSilent;
+  }
+  throw std::invalid_argument("invalid --ote-backend value: " + value);
+}
+
 size_t ParseSizeValue(const std::string& arg, const std::string& prefix) {
   const auto value = arg.substr(prefix.size());
   if (value.empty()) {
@@ -177,6 +194,16 @@ DemoConfig ParseDemoConfig(int argc, char** argv) {
       }
       config.receiver_size = ParseSizeValue(
           std::string("--receiver-size=") + argv[++i], "--receiver-size=");
+      continue;
+    } else if (arg.rfind("--ote-backend=", 0) == 0) {
+      config.ote_backend =
+          ParseOteBackendValue(arg.substr(std::string("--ote-backend=").size()));
+      continue;
+    } else if (arg == "--ote-backend") {
+      if (i + 1 >= argc) {
+        throw std::invalid_argument("missing value for --ote-backend");
+      }
+      config.ote_backend = ParseOteBackendValue(argv[++i]);
       continue;
     } else if (arg.rfind("--party-threads=", 0) == 0) {
       config.party_threads = ParseSizeValue(arg, "--party-threads=");
@@ -405,6 +432,10 @@ void PrintPsuSenderSummary(const examples::onemalpsu::PsuResult& result) {
             << ", breakdown_step2_peqt_comm_mb="
             << BytesToMB(result.peqt_bytes);
   if (uses_oprf) {
+    std::cout << ", final_ot_backend="
+              << examples::onemalpsu::OteBackendName(result.ote_backend);
+  }
+  if (uses_oprf) {
     std::cout << ", breakdown_oprf_time_s=" << result.oprf_time_s
               << ", breakdown_oprf_comm_mb=" << BytesToMB(result.oprf_bytes);
   }
@@ -442,6 +473,10 @@ void PrintPsuReceiverSummary(const examples::onemalpsu::PsuResult& result) {
             << BytesToMB(result.mqrpmt_link_bytes)
             << ", breakdown_step2_peqt_comm_mb="
             << BytesToMB(result.peqt_bytes);
+  if (uses_oprf) {
+    std::cout << ", final_ot_backend="
+              << examples::onemalpsu::OteBackendName(result.ote_backend);
+  }
   if (uses_oprf) {
     std::cout << ", breakdown_oprf_time_s=" << result.oprf_time_s
               << ", breakdown_oprf_comm_mb=" << BytesToMB(result.oprf_bytes);
@@ -681,8 +716,10 @@ int main(int argc, char** argv) {
     examples::onemalpsu::ProtocolOptions options;
     options.okvs_backend = kOkvsBackend;
     options.party_threads = gConfig.party_threads;
+    options.ote_backend = gConfig.ote_backend;
     options.ssoprf_address = kSsoprfAddress;
     options.oprf_address = kOprfAddress;
+    options.ote_address = kOteAddress;
 
     std::cout << "onemalpsu role=" << kRoleName << ", rank=" << kRoleRank
               << ", protocol=" << DemoProtocolName(protocol)
@@ -691,7 +728,12 @@ int main(int argc, char** argv) {
               << ", sender_size=" << gConfig.sender_size
               << ", receiver_size=" << gConfig.receiver_size
               << ", intersection=" << gConfig.intersection
-              << ", party_threads=" << gConfig.party_threads << std::endl;
+              << ", party_threads=" << gConfig.party_threads;
+    if (protocol == DemoProtocol::kPsu || protocol == DemoProtocol::kPsuEqote) {
+      std::cout << ", ote_backend="
+                << examples::onemalpsu::OteBackendName(gConfig.ote_backend);
+    }
+    std::cout << std::endl;
 
     if (protocol == DemoProtocol::kMqrpmt && kRoleRank == 0) {
       auto sender_set = MakeSenderSet();

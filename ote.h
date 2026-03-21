@@ -11,10 +11,19 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "absl/types/span.h"
+#include "coproto/Socket/AsioSocket.h"
+#include "coproto/coproto.h"
+#include "cryptoTools/Common/BitVector.h"
+#include "cryptoTools/Crypto/PRNG.h"
+#include "examples/onemalpsu/coproto_asio_globals.h"
 #include "examples/onemalpsu/debug_logging.h"
+#include "examples/onemalpsu/protocol.h"
+#include "libOTe/TwoChooseOne/Silent/SilentOtExtReceiver.h"
+#include "libOTe/TwoChooseOne/Silent/SilentOtExtSender.h"
 #include "yacl/base/byte_container_view.h"
 #include "yacl/base/dynamic_bitset.h"
 #include "yacl/base/exception.h"
@@ -45,16 +54,37 @@ inline void ChosenOteDebugLog(const std::string& message) {
   debug::LogKv("chosen_ote", message);
 }
 
+inline size_t ParseBatchItemCountEnv(const char* env_name) {
+  if (const char* env = std::getenv(env_name)) {
+    char* end = nullptr;
+    const auto parsed = std::strtoull(env, &end, 10);
+    if (end != env && *end == '\0' && parsed > 0) {
+      return static_cast<size_t>(parsed);
+    }
+  }
+  return 0;
+}
+
 inline size_t OteBatchItemCount() {
   static const size_t batch_items = [] {
-    if (const char* env = std::getenv("ONEMALPSU_OTE_BATCH_ITEMS")) {
-      char* end = nullptr;
-      const auto parsed = std::strtoull(env, &end, 10);
-      if (end != env && *end == '\0' && parsed > 0) {
-        return static_cast<size_t>(parsed);
-      }
+    if (const size_t parsed = ParseBatchItemCountEnv("ONEMALPSU_OTE_BATCH_ITEMS")) {
+      return parsed;
     }
     return static_cast<size_t>(1) << 16;
+  }();
+  return batch_items;
+}
+
+inline size_t SilentOteBatchItemCount() {
+  static const size_t batch_items = [] {
+    if (const size_t parsed =
+            ParseBatchItemCountEnv("ONEMALPSU_SILENT_OTE_BATCH_ITEMS")) {
+      return parsed;
+    }
+    if (const size_t parsed = ParseBatchItemCountEnv("ONEMALPSU_OTE_BATCH_ITEMS")) {
+      return parsed;
+    }
+    return static_cast<size_t>(1) << 15;
   }();
   return batch_items;
 }
@@ -93,6 +123,121 @@ inline yacl::dynamic_bitset<uint128_t> ToChoiceBits(
     bits[i] = choices[i];
   }
   return bits;
+}
+
+
+using OteSocket = coproto::AsioSocket;
+using SilentBitVector = osuCrypto::BitVector;
+using SilentBlock = osuCrypto::block;
+using SilentPRNG = osuCrypto::PRNG;
+
+inline void FlushOteSocket(coproto::Socket& sock,
+                           const std::string& address,
+                           std::string_view role) {
+  OteDebugLog(std::string(role) + " flush start address=" + address);
+  coproto::sync_wait(sock.flush());
+  OteDebugLog(std::string(role) + " flush done address=" + address);
+}
+
+inline SilentBlock U128ToSilentBlock(uint128_t value) {
+  SilentBlock block;
+  static_assert(sizeof(block) == sizeof(value));
+  std::memcpy(&block, &value, sizeof(value));
+  return block;
+}
+
+inline uint128_t SilentBlockToU128(const SilentBlock& block) {
+  uint128_t value = 0;
+  static_assert(sizeof(value) == sizeof(block));
+  std::memcpy(&value, &block, sizeof(block));
+  return value;
+}
+
+struct ParsedOteAddress {
+  std::string host;
+  uint16_t port = 0;
+};
+
+inline ParsedOteAddress ParseOteAddress(const std::string& address) {
+  const auto pos = address.rfind(':');
+  YACL_ENFORCE(pos != std::string::npos,
+               "ote address must be host:port, got={}", address);
+  ParsedOteAddress parsed;
+  parsed.host = address.substr(0, pos);
+  const auto port_str = address.substr(pos + 1);
+  int port = 0;
+  try {
+    port = std::stoi(port_str);
+  } catch (const std::exception&) {
+    YACL_THROW("invalid ote port in address: {}", address);
+  }
+  YACL_ENFORCE(port > 0 && port <= 65535, "invalid ote port={}", port);
+  parsed.port = static_cast<uint16_t>(port);
+  return parsed;
+}
+
+inline std::string MakeOteBatchAddress(const std::string& base_address,
+                                       size_t batch_idx) {
+  auto parsed = ParseOteAddress(base_address);
+  const uint32_t port =
+      static_cast<uint32_t>(parsed.port) + static_cast<uint32_t>(batch_idx);
+  YACL_ENFORCE(port <= 65535,
+               "ote batch port overflow, base={}, batch_idx={}",
+               base_address, batch_idx);
+  std::ostringstream oss;
+  oss << parsed.host << ":" << port;
+  return oss.str();
+}
+
+inline OteSocket ConnectOteSocket(const std::string& address, bool server) {
+  {
+    std::ostringstream oss;
+    oss << "connect socket start address=" << address
+        << ", server=" << server;
+    OteDebugLog(oss.str());
+  }
+  if (server) {
+    auto sock = coproto::asioConnect(address, true);
+    OteDebugLog("connect socket done address=" + address + ", server=1");
+    return sock;
+  }
+
+  constexpr int kMaxRetry = 200;
+  for (int attempt = 0; attempt < kMaxRetry; ++attempt) {
+    try {
+      auto sock = coproto::asioConnect(address, false);
+      std::ostringstream oss;
+      oss << "connect socket done address=" << address
+          << ", server=0, attempts=" << (attempt + 1);
+      OteDebugLog(oss.str());
+      return sock;
+    } catch (const std::exception& e) {
+      if (attempt == 0 || (attempt + 1) % 20 == 0) {
+        std::ostringstream oss;
+        oss << "connect socket retry address=" << address
+            << ", next_attempt=" << (attempt + 2)
+            << ", error=" << e.what();
+        OteDebugLog(oss.str());
+      }
+      if (attempt + 1 == kMaxRetry) {
+        throw;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+  YACL_THROW("failed to connect ote socket: {}", address);
+}
+
+inline SilentBitVector ToSilentChoiceBits(const std::vector<bool>& choices) {
+  SilentBitVector bits(choices.size());
+  for (size_t i = 0; i < choices.size(); ++i) {
+    bits[i] = choices[i] ? 1 : 0;
+  }
+  return bits;
+}
+
+inline osuCrypto::u64 SilentOteThreadCount(const ProtocolOptions& options) {
+  return static_cast<osuCrypto::u64>(std::max<size_t>(1, options.party_threads));
 }
 
 class ChosenOtKosSender {
@@ -237,6 +382,7 @@ struct SenderResult {
 struct ReceiverResult {
   std::vector<uint128_t> values;
   std::vector<uint128_t> tags;
+  std::vector<uint128_t> aux_shares;
   size_t bytes = 0;
   double time_s = 0;
 };
@@ -247,12 +393,359 @@ struct ValueReceiverResult {
   double time_s = 0;
 };
 
+
+inline SenderResult RunSilentSenderRole(
+    const std::shared_ptr<yacl::link::Context>& ctx,
+    const std::vector<uint128_t>& values, const std::vector<uint128_t>& tags,
+    const std::vector<uint128_t>& aux_shares, const ProtocolOptions& options) {
+  YACL_ENFORCE(ctx != nullptr, "silent ote sender ctx is null");
+  YACL_ENFORCE(!options.ote_address.empty(),
+               "silent ote_address must not be empty");
+
+  SenderResult result;
+  if (values.empty()) {
+    return result;
+  }
+
+  {
+    std::ostringstream oss;
+    oss << "sender start n=" << values.size()
+        << ", batch_items=" << SilentOteBatchItemCount()
+        << ", impl=" << examples::onemalpsu::OteBackendName(options.ote_backend)
+        << ", address=" << options.ote_address;
+    OteDebugLog(oss.str());
+  }
+
+  const auto begin = std::chrono::steady_clock::now();
+  const size_t batch_items = SilentOteBatchItemCount();
+  size_t batch_idx = 0;
+  for (size_t offset = 0; offset < values.size();
+       offset += batch_items, ++batch_idx) {
+    const size_t batch_n = std::min(batch_items, values.size() - offset);
+    const std::string address =
+        MakeOteBatchAddress(options.ote_address, batch_idx);
+    {
+      std::ostringstream oss;
+      oss << "sender silent batch start offset=" << offset
+          << ", batch_n=" << batch_n << ", address=" << address;
+      OteDebugLog(oss.str());
+    }
+
+    auto sock = ConnectOteSocket(address, true);
+    osuCrypto::SilentOtExtSender sender;
+    sender.configure(batch_n * 3, 2, SilentOteThreadCount(options),
+                     osuCrypto::SilentSecType::Malicious);
+    std::vector<std::array<SilentBlock, 2>> msgs(batch_n * 3);
+    for (size_t i = 0; i < batch_n; ++i) {
+      msgs[3 * i][0] = U128ToSilentBlock(values[offset + i]);
+      msgs[3 * i][1] = osuCrypto::ZeroBlock;
+      msgs[3 * i + 1][0] = U128ToSilentBlock(tags[offset + i]);
+      msgs[3 * i + 1][1] = osuCrypto::ZeroBlock;
+      msgs[3 * i + 2][0] = U128ToSilentBlock(aux_shares[offset + i]);
+      msgs[3 * i + 2][1] = osuCrypto::ZeroBlock;
+    }
+
+    SilentPRNG prng(U128ToSilentBlock(yacl::crypto::FastRandU128()));
+    coproto::sync_wait(sender.sendChosen(
+        osuCrypto::span<std::array<SilentBlock, 2>>(msgs.data(), msgs.size()),
+        prng, sock));
+    FlushOteSocket(sock, address, "sender");
+    result.bytes +=
+        static_cast<size_t>(sock.bytesSent() + sock.bytesReceived());
+
+    {
+      std::ostringstream oss;
+      oss << "sender silent batch done offset=" << offset
+          << ", batch_n=" << batch_n;
+      OteDebugLog(oss.str());
+    }
+  }
+
+  const auto end = std::chrono::steady_clock::now();
+  result.time_s = std::chrono::duration<double>(end - begin).count();
+  {
+    std::ostringstream oss;
+    oss << "sender done bytes=" << result.bytes
+        << ", elapsed_s=" << result.time_s;
+    OteDebugLog(oss.str());
+  }
+  return result;
+}
+
+inline ReceiverResult RunSilentReceiverRole(
+    const std::shared_ptr<yacl::link::Context>& ctx,
+    const std::vector<uint8_t>& choices, const ProtocolOptions& options) {
+  YACL_ENFORCE(ctx != nullptr, "silent ote receiver ctx is null");
+  YACL_ENFORCE(!options.ote_address.empty(),
+               "silent ote_address must not be empty");
+
+  ReceiverResult result;
+  result.values.assign(choices.size(), 0);
+  result.tags.assign(choices.size(), 0);
+  result.aux_shares.assign(choices.size(), 0);
+  if (choices.empty()) {
+    return result;
+  }
+
+  {
+    std::ostringstream oss;
+    oss << "receiver start n=" << choices.size()
+        << ", batch_items=" << SilentOteBatchItemCount()
+        << ", impl=" << examples::onemalpsu::OteBackendName(options.ote_backend)
+        << ", address=" << options.ote_address;
+    OteDebugLog(oss.str());
+  }
+
+  const auto begin = std::chrono::steady_clock::now();
+  const size_t batch_items = SilentOteBatchItemCount();
+  size_t batch_idx = 0;
+  for (size_t offset = 0; offset < choices.size();
+       offset += batch_items, ++batch_idx) {
+    const size_t batch_n = std::min(batch_items, choices.size() - offset);
+    const std::string address =
+        MakeOteBatchAddress(options.ote_address, batch_idx);
+    {
+      std::ostringstream oss;
+      oss << "receiver silent batch start offset=" << offset
+          << ", batch_n=" << batch_n << ", address=" << address;
+      OteDebugLog(oss.str());
+    }
+
+    std::vector<bool> batch_choices(batch_n * 3, false);
+    for (size_t i = 0; i < batch_n; ++i) {
+      const bool choice = (choices[offset + i] & 1U) != 0U;
+      batch_choices[3 * i] = choice;
+      batch_choices[3 * i + 1] = choice;
+      batch_choices[3 * i + 2] = choice;
+    }
+
+    auto sock = ConnectOteSocket(address, false);
+    osuCrypto::SilentOtExtReceiver receiver;
+    receiver.configure(batch_n * 3, 2, SilentOteThreadCount(options),
+                       osuCrypto::SilentSecType::Malicious);
+    auto choice_bits = ToSilentChoiceBits(batch_choices);
+    std::vector<SilentBlock> recv_blocks(batch_n * 3, osuCrypto::ZeroBlock);
+    SilentPRNG prng(U128ToSilentBlock(yacl::crypto::FastRandU128()));
+    coproto::sync_wait(receiver.receiveChosen(
+        choice_bits,
+        osuCrypto::span<SilentBlock>(recv_blocks.data(), recv_blocks.size()),
+        prng, sock));
+    FlushOteSocket(sock, address, "receiver");
+    result.bytes +=
+        static_cast<size_t>(sock.bytesSent() + sock.bytesReceived());
+
+    for (size_t i = 0; i < batch_n; ++i) {
+      result.values[offset + i] = SilentBlockToU128(recv_blocks[3 * i]);
+      result.tags[offset + i] = SilentBlockToU128(recv_blocks[3 * i + 1]);
+      result.aux_shares[offset + i] =
+          SilentBlockToU128(recv_blocks[3 * i + 2]);
+    }
+
+    {
+      std::ostringstream oss;
+      oss << "receiver silent batch done offset=" << offset
+          << ", batch_n=" << batch_n;
+      OteDebugLog(oss.str());
+    }
+  }
+
+  const auto end = std::chrono::steady_clock::now();
+  result.time_s = std::chrono::duration<double>(end - begin).count();
+  {
+    std::ostringstream oss;
+    oss << "receiver done bytes=" << result.bytes
+        << ", elapsed_s=" << result.time_s;
+    OteDebugLog(oss.str());
+  }
+  return result;
+}
+
+inline SenderResult RunSilentEqSenderRole(
+    const std::shared_ptr<yacl::link::Context>& ctx,
+    const std::vector<uint128_t>& values, const std::vector<uint128_t>& tags,
+    const std::vector<uint128_t>& aux_shares,
+    const std::vector<uint8_t>& sender_share, const ProtocolOptions& options) {
+  YACL_ENFORCE(ctx != nullptr, "silent eqote sender ctx is null");
+  YACL_ENFORCE(!options.ote_address.empty(),
+               "silent ote_address must not be empty");
+
+  SenderResult result;
+  if (values.empty()) {
+    return result;
+  }
+
+  {
+    std::ostringstream oss;
+    oss << "sender start n=" << values.size()
+        << ", batch_items=" << SilentOteBatchItemCount()
+        << ", impl=" << examples::onemalpsu::OteBackendName(options.ote_backend)
+        << "_eqote, address=" << options.ote_address;
+    EqOteDebugLog(oss.str());
+  }
+
+  const auto begin = std::chrono::steady_clock::now();
+  const size_t batch_items = SilentOteBatchItemCount();
+  size_t batch_idx = 0;
+  for (size_t offset = 0; offset < values.size();
+       offset += batch_items, ++batch_idx) {
+    const size_t batch_n = std::min(batch_items, values.size() - offset);
+    const std::string address =
+        MakeOteBatchAddress(options.ote_address, batch_idx);
+    {
+      std::ostringstream oss;
+      oss << "sender silent batch start offset=" << offset
+          << ", batch_n=" << batch_n << ", address=" << address;
+      EqOteDebugLog(oss.str());
+    }
+
+    auto sock = ConnectOteSocket(address, true);
+    osuCrypto::SilentOtExtSender sender;
+    sender.configure(batch_n * 3, 2, SilentOteThreadCount(options),
+                     osuCrypto::SilentSecType::Malicious);
+    std::vector<std::array<SilentBlock, 2>> msgs(batch_n * 3);
+    for (size_t i = 0; i < batch_n; ++i) {
+      const size_t share_bit =
+          static_cast<size_t>(sender_share[offset + i] & 1U);
+      msgs[3 * i][0] = osuCrypto::ZeroBlock;
+      msgs[3 * i][1] = osuCrypto::ZeroBlock;
+      msgs[3 * i][share_bit] = U128ToSilentBlock(values[offset + i]);
+      msgs[3 * i + 1][0] = osuCrypto::ZeroBlock;
+      msgs[3 * i + 1][1] = osuCrypto::ZeroBlock;
+      msgs[3 * i + 1][share_bit] = U128ToSilentBlock(tags[offset + i]);
+      msgs[3 * i + 2][0] = osuCrypto::ZeroBlock;
+      msgs[3 * i + 2][1] = osuCrypto::ZeroBlock;
+      msgs[3 * i + 2][share_bit] = U128ToSilentBlock(aux_shares[offset + i]);
+    }
+
+    SilentPRNG prng(U128ToSilentBlock(yacl::crypto::FastRandU128()));
+    coproto::sync_wait(sender.sendChosen(
+        osuCrypto::span<std::array<SilentBlock, 2>>(msgs.data(), msgs.size()),
+        prng, sock));
+    FlushOteSocket(sock, address, "sender");
+    result.bytes +=
+        static_cast<size_t>(sock.bytesSent() + sock.bytesReceived());
+
+    {
+      std::ostringstream oss;
+      oss << "sender silent batch done offset=" << offset
+          << ", batch_n=" << batch_n;
+      EqOteDebugLog(oss.str());
+    }
+  }
+
+  const auto end = std::chrono::steady_clock::now();
+  result.time_s = std::chrono::duration<double>(end - begin).count();
+  {
+    std::ostringstream oss;
+    oss << "sender done bytes=" << result.bytes
+        << ", elapsed_s=" << result.time_s;
+    EqOteDebugLog(oss.str());
+  }
+  return result;
+}
+
+inline ReceiverResult RunSilentEqReceiverRole(
+    const std::shared_ptr<yacl::link::Context>& ctx,
+    const std::vector<uint8_t>& receiver_share,
+    const ProtocolOptions& options) {
+  YACL_ENFORCE(ctx != nullptr, "silent eqote receiver ctx is null");
+  YACL_ENFORCE(!options.ote_address.empty(),
+               "silent ote_address must not be empty");
+
+  ReceiverResult result;
+  result.values.assign(receiver_share.size(), 0);
+  result.tags.assign(receiver_share.size(), 0);
+  result.aux_shares.assign(receiver_share.size(), 0);
+  if (receiver_share.empty()) {
+    return result;
+  }
+
+  {
+    std::ostringstream oss;
+    oss << "receiver start n=" << receiver_share.size()
+        << ", batch_items=" << SilentOteBatchItemCount()
+        << ", impl=" << examples::onemalpsu::OteBackendName(options.ote_backend)
+        << "_eqote, address=" << options.ote_address;
+    EqOteDebugLog(oss.str());
+  }
+
+  const auto begin = std::chrono::steady_clock::now();
+  const size_t batch_items = SilentOteBatchItemCount();
+  size_t batch_idx = 0;
+  for (size_t offset = 0; offset < receiver_share.size();
+       offset += batch_items, ++batch_idx) {
+    const size_t batch_n =
+        std::min(batch_items, receiver_share.size() - offset);
+    const std::string address =
+        MakeOteBatchAddress(options.ote_address, batch_idx);
+    {
+      std::ostringstream oss;
+      oss << "receiver silent batch start offset=" << offset
+          << ", batch_n=" << batch_n << ", address=" << address;
+      EqOteDebugLog(oss.str());
+    }
+
+    std::vector<bool> batch_choices(batch_n * 3, false);
+    for (size_t i = 0; i < batch_n; ++i) {
+      const bool choice = (receiver_share[offset + i] & 1U) != 0U;
+      batch_choices[3 * i] = choice;
+      batch_choices[3 * i + 1] = choice;
+      batch_choices[3 * i + 2] = choice;
+    }
+
+    auto sock = ConnectOteSocket(address, false);
+    osuCrypto::SilentOtExtReceiver receiver;
+    receiver.configure(batch_n * 3, 2, SilentOteThreadCount(options),
+                       osuCrypto::SilentSecType::Malicious);
+    auto choice_bits = ToSilentChoiceBits(batch_choices);
+    std::vector<SilentBlock> recv_blocks(batch_n * 3, osuCrypto::ZeroBlock);
+    SilentPRNG prng(U128ToSilentBlock(yacl::crypto::FastRandU128()));
+    coproto::sync_wait(receiver.receiveChosen(
+        choice_bits,
+        osuCrypto::span<SilentBlock>(recv_blocks.data(), recv_blocks.size()),
+        prng, sock));
+    FlushOteSocket(sock, address, "receiver");
+    result.bytes +=
+        static_cast<size_t>(sock.bytesSent() + sock.bytesReceived());
+
+    for (size_t i = 0; i < batch_n; ++i) {
+      result.values[offset + i] = SilentBlockToU128(recv_blocks[3 * i]);
+      result.tags[offset + i] = SilentBlockToU128(recv_blocks[3 * i + 1]);
+      result.aux_shares[offset + i] =
+          SilentBlockToU128(recv_blocks[3 * i + 2]);
+    }
+
+    {
+      std::ostringstream oss;
+      oss << "receiver silent batch done offset=" << offset
+          << ", batch_n=" << batch_n;
+      EqOteDebugLog(oss.str());
+    }
+  }
+
+  const auto end = std::chrono::steady_clock::now();
+  result.time_s = std::chrono::duration<double>(end - begin).count();
+  {
+    std::ostringstream oss;
+    oss << "receiver done bytes=" << result.bytes
+        << ", elapsed_s=" << result.time_s;
+    EqOteDebugLog(oss.str());
+  }
+  return result;
+}
+
 inline SenderResult RunSenderRole(
     const std::shared_ptr<yacl::link::Context>& ctx,
-    const std::vector<uint128_t>& values, const std::vector<uint128_t>& tags) {
+    const std::vector<uint128_t>& values, const std::vector<uint128_t>& tags,
+    const std::vector<uint128_t>& aux_shares, const ProtocolOptions& options) {
   YACL_ENFORCE(ctx != nullptr, "ote sender ctx is null");
   YACL_ENFORCE(values.size() == tags.size(),
                "ote sender values/tags size mismatch");
+  YACL_ENFORCE(values.size() == aux_shares.size(),
+               "ote sender values/aux_shares size mismatch");
+  if (options.ote_backend == OteBackend::kSilent) {
+    return RunSilentSenderRole(ctx, values, tags, aux_shares, options);
+  }
 
   SenderResult result;
   if (values.empty()) {
@@ -284,12 +777,14 @@ inline SenderResult RunSenderRole(
       OteDebugLog(oss.str());
     }
 
-    std::vector<std::array<uint128_t, 2>> msgs(batch_n * 2);
+    std::vector<std::array<uint128_t, 2>> msgs(batch_n * 3);
     for (size_t i = 0; i < batch_n; ++i) {
-      msgs[2 * i][0] = values[offset + i];
-      msgs[2 * i][1] = 0;
-      msgs[2 * i + 1][0] = tags[offset + i];
-      msgs[2 * i + 1][1] = 0;
+      msgs[3 * i][0] = values[offset + i];
+      msgs[3 * i][1] = 0;
+      msgs[3 * i + 1][0] = tags[offset + i];
+      msgs[3 * i + 1][1] = 0;
+      msgs[3 * i + 2][0] = aux_shares[offset + i];
+      msgs[3 * i + 2][1] = 0;
     }
 
     auto io_ctx =
@@ -316,15 +811,18 @@ inline SenderResult RunSenderRole(
   }
   return result;
 }
-
 inline ReceiverResult RunReceiverRole(
     const std::shared_ptr<yacl::link::Context>& ctx,
-    const std::vector<uint8_t>& choices) {
+    const std::vector<uint8_t>& choices, const ProtocolOptions& options) {
   YACL_ENFORCE(ctx != nullptr, "ote receiver ctx is null");
+  if (options.ote_backend == OteBackend::kSilent) {
+    return RunSilentReceiverRole(ctx, choices, options);
+  }
 
   ReceiverResult result;
   result.values.assign(choices.size(), 0);
   result.tags.assign(choices.size(), 0);
+  result.aux_shares.assign(choices.size(), 0);
   if (choices.empty()) {
     return result;
   }
@@ -346,8 +844,7 @@ inline ReceiverResult RunReceiverRole(
 
   const size_t batch_items = OteBatchItemCount();
   for (size_t offset = 0; offset < choices.size(); offset += batch_items) {
-    const size_t batch_n =
-        std::min(batch_items, choices.size() - offset);
+    const size_t batch_n = std::min(batch_items, choices.size() - offset);
     {
       std::ostringstream oss;
       oss << "receiver kos batch start offset=" << offset
@@ -355,23 +852,25 @@ inline ReceiverResult RunReceiverRole(
       OteDebugLog(oss.str());
     }
 
-    std::vector<bool> batch_choices(batch_n * 2, false);
+    std::vector<bool> batch_choices(batch_n * 3, false);
     for (size_t i = 0; i < batch_n; ++i) {
       const bool choice = (choices[offset + i] & 1U) != 0U;
-      batch_choices[2 * i] = choice;
-      batch_choices[2 * i + 1] = choice;
+      batch_choices[3 * i] = choice;
+      batch_choices[3 * i + 1] = choice;
+      batch_choices[3 * i + 2] = choice;
     }
 
     auto io_ctx =
         SpawnOteContext(ctx, "psu_ote_batch_" + std::to_string(offset));
     auto recv_blocks = receiver.RecvOn(io_ctx, batch_choices, kOteCipherTag);
-    YACL_ENFORCE(recv_blocks.size() == batch_n * 2,
+    YACL_ENFORCE(recv_blocks.size() == batch_n * 3,
                  "ote recv block count mismatch, got={}, expect={}",
-                 recv_blocks.size(), batch_n * 2);
+                 recv_blocks.size(), batch_n * 3);
 
     for (size_t i = 0; i < batch_n; ++i) {
-      result.values[offset + i] = recv_blocks[2 * i];
-      result.tags[offset + i] = recv_blocks[2 * i + 1];
+      result.values[offset + i] = recv_blocks[3 * i];
+      result.tags[offset + i] = recv_blocks[3 * i + 1];
+      result.aux_shares[offset + i] = recv_blocks[3 * i + 2];
     }
 
     {
@@ -394,16 +893,22 @@ inline ReceiverResult RunReceiverRole(
   }
   return result;
 }
-
 inline SenderResult RunEqSenderRole(
     const std::shared_ptr<yacl::link::Context>& ctx,
     const std::vector<uint128_t>& values, const std::vector<uint128_t>& tags,
-    const std::vector<uint8_t>& sender_share) {
+    const std::vector<uint128_t>& aux_shares,
+    const std::vector<uint8_t>& sender_share, const ProtocolOptions& options) {
   YACL_ENFORCE(ctx != nullptr, "eqote sender ctx is null");
   YACL_ENFORCE(values.size() == tags.size(),
                "eqote sender values/tags size mismatch");
+  YACL_ENFORCE(values.size() == aux_shares.size(),
+               "eqote sender values/aux_shares size mismatch");
   YACL_ENFORCE(values.size() == sender_share.size(),
                "eqote sender values/share size mismatch");
+  if (options.ote_backend == OteBackend::kSilent) {
+    return RunSilentEqSenderRole(ctx, values, tags, aux_shares, sender_share,
+                                 options);
+  }
 
   SenderResult result;
   if (values.empty()) {
@@ -435,16 +940,19 @@ inline SenderResult RunEqSenderRole(
       EqOteDebugLog(oss.str());
     }
 
-    std::vector<std::array<uint128_t, 2>> msgs(batch_n * 2);
+    std::vector<std::array<uint128_t, 2>> msgs(batch_n * 3);
     for (size_t i = 0; i < batch_n; ++i) {
       const size_t share_bit =
           static_cast<size_t>(sender_share[offset + i] & 1U);
-      msgs[2 * i][0] = 0;
-      msgs[2 * i][1] = 0;
-      msgs[2 * i][share_bit] = values[offset + i];
-      msgs[2 * i + 1][0] = 0;
-      msgs[2 * i + 1][1] = 0;
-      msgs[2 * i + 1][share_bit] = tags[offset + i];
+      msgs[3 * i][0] = 0;
+      msgs[3 * i][1] = 0;
+      msgs[3 * i][share_bit] = values[offset + i];
+      msgs[3 * i + 1][0] = 0;
+      msgs[3 * i + 1][1] = 0;
+      msgs[3 * i + 1][share_bit] = tags[offset + i];
+      msgs[3 * i + 2][0] = 0;
+      msgs[3 * i + 2][1] = 0;
+      msgs[3 * i + 2][share_bit] = aux_shares[offset + i];
     }
 
     auto io_ctx =
@@ -471,15 +979,19 @@ inline SenderResult RunEqSenderRole(
   }
   return result;
 }
-
 inline ReceiverResult RunEqReceiverRole(
     const std::shared_ptr<yacl::link::Context>& ctx,
-    const std::vector<uint8_t>& receiver_share) {
+    const std::vector<uint8_t>& receiver_share,
+    const ProtocolOptions& options) {
   YACL_ENFORCE(ctx != nullptr, "eqote receiver ctx is null");
+  if (options.ote_backend == OteBackend::kSilent) {
+    return RunSilentEqReceiverRole(ctx, receiver_share, options);
+  }
 
   ReceiverResult result;
   result.values.assign(receiver_share.size(), 0);
   result.tags.assign(receiver_share.size(), 0);
+  result.aux_shares.assign(receiver_share.size(), 0);
   if (receiver_share.empty()) {
     return result;
   }
@@ -511,24 +1023,26 @@ inline ReceiverResult RunEqReceiverRole(
       EqOteDebugLog(oss.str());
     }
 
-    std::vector<bool> batch_choices(batch_n * 2, false);
+    std::vector<bool> batch_choices(batch_n * 3, false);
     for (size_t i = 0; i < batch_n; ++i) {
       const bool choice = (receiver_share[offset + i] & 1U) != 0U;
-      batch_choices[2 * i] = choice;
-      batch_choices[2 * i + 1] = choice;
+      batch_choices[3 * i] = choice;
+      batch_choices[3 * i + 1] = choice;
+      batch_choices[3 * i + 2] = choice;
     }
 
     auto io_ctx =
         SpawnOteContext(ctx, "psu_eqote_batch_" + std::to_string(offset));
     auto recv_blocks =
         receiver.RecvOn(io_ctx, batch_choices, kEqOteCipherTag);
-    YACL_ENFORCE(recv_blocks.size() == batch_n * 2,
+    YACL_ENFORCE(recv_blocks.size() == batch_n * 3,
                  "eqote recv block count mismatch, got={}, expect={}",
-                 recv_blocks.size(), batch_n * 2);
+                 recv_blocks.size(), batch_n * 3);
 
     for (size_t i = 0; i < batch_n; ++i) {
-      result.values[offset + i] = recv_blocks[2 * i];
-      result.tags[offset + i] = recv_blocks[2 * i + 1];
+      result.values[offset + i] = recv_blocks[3 * i];
+      result.tags[offset + i] = recv_blocks[3 * i + 1];
+      result.aux_shares[offset + i] = recv_blocks[3 * i + 2];
     }
 
     {
@@ -551,7 +1065,6 @@ inline ReceiverResult RunEqReceiverRole(
   }
   return result;
 }
-
 inline SenderResult RunEqValueSenderRole(
     const std::shared_ptr<yacl::link::Context>& ctx,
     const std::vector<uint128_t>& values,

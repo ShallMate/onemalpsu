@@ -104,17 +104,18 @@ inline AltModPrf::KeyType ExpandKey512FromSeed(uint128_t seed) {
 
 inline std::vector<uint128_t> EvalAltModPrf(const AltModPrf::KeyType& key,
                                             const std::vector<uint128_t>& xs) {
+  static_assert(sizeof(block) == sizeof(uint128_t));
   AltModPrf prf(key);
   std::vector<block> inputs(xs.size());
   std::vector<block> outputs(xs.size());
-  for (size_t i = 0; i < xs.size(); ++i) {
-    inputs[i] = U128ToBlock(xs[i]);
+  if (!xs.empty()) {
+    std::memcpy(inputs.data(), xs.data(), xs.size() * sizeof(uint128_t));
   }
   prf.eval(inputs, outputs);
 
   std::vector<uint128_t> ret(xs.size());
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    ret[i] = BlockToU128(outputs[i]);
+  if (!outputs.empty()) {
+    std::memcpy(ret.data(), outputs.data(), outputs.size() * sizeof(block));
   }
   return ret;
 }
@@ -203,18 +204,16 @@ inline SsoprfSocket ConnectSsoprfSocket(const std::string& address,
   YACL_THROW("failed to connect ssoprf socket: {}", address);
 }
 
-inline SsoprfResult RunSsoprfReceiverRoleSingle(
-    const std::vector<uint128_t>& xs, const std::string& address,
-    size_t num_threads = 1, bool server = false) {
-  const u64 n = static_cast<u64>(xs.size());
+inline size_t RunSsoprfReceiverRoleSingleInto(
+    const uint128_t* xs, size_t input_size, uint128_t* out_share,
+    const std::string& address, size_t num_threads = 1, bool server = false) {
+  const u64 n = static_cast<u64>(input_size);
   const u64 nt = static_cast<u64>(std::max<size_t>(1, num_threads));
   const u64 log_batch = 18;
   const bool use_mod2f4_ot = true;
 
-  SsoprfResult result;
-  result.share.assign(xs.size(), 0);
   if (n == 0) {
-    return result;
+    return 0;
   }
 
   {
@@ -232,9 +231,7 @@ inline SsoprfResult RunSsoprfReceiverRoleSingle(
 
   PRNG prng_x(OneBlock);
   std::vector<block> inputs(n);
-  for (u64 i = 0; i < n; ++i) {
-    inputs[i] = U128ToBlock(xs[i]);
-  }
+  std::memcpy(inputs.data(), xs, input_size * sizeof(uint128_t));
   std::vector<block> share_x(n);
 
   auto party_x = [&]() -> macoro::task<void> {
@@ -267,34 +264,46 @@ inline SsoprfResult RunSsoprfReceiverRoleSingle(
   FlushSsoprfSocket(sock, address, "receiver");
 
   for (u64 i = 0; i < n; ++i) {
-    result.share[i] = BlockToU128(share_x[i]);
+    out_share[i] = BlockToU128(share_x[i]);
   }
-  result.bytes =
+  const size_t bytes =
       static_cast<size_t>(sock.bytesSent() + sock.bytesReceived());
   {
     std::ostringstream oss;
     oss << "receiver single done address=" << address << ", bytes="
-        << result.bytes;
+        << bytes;
     SsoprfDebugLog(oss.str());
   }
   static_cast<void>(work);
+  return bytes;
+}
+
+inline SsoprfResult RunSsoprfReceiverRoleSingle(
+    const std::vector<uint128_t>& xs, const std::string& address,
+    size_t num_threads = 1, bool server = false) {
+  SsoprfResult result;
+  result.share.assign(xs.size(), 0);
+  if (xs.empty()) {
+    return result;
+  }
+  result.bytes = RunSsoprfReceiverRoleSingleInto(
+      xs.data(), xs.size(), result.share.data(), address, num_threads, server);
   return result;
 }
 
-inline SsoprfResult RunSsoprfSenderRoleSingle(size_t input_size,
-                                              uint128_t key_seed,
-                                              const std::string& address,
-                                              size_t num_threads = 1,
-                                              bool server = true) {
+inline size_t RunSsoprfSenderRoleSingleInto(size_t input_size,
+                                            uint128_t key_seed,
+                                            uint128_t* out_share,
+                                            const std::string& address,
+                                            size_t num_threads = 1,
+                                            bool server = true) {
   const u64 n = static_cast<u64>(input_size);
   const u64 nt = static_cast<u64>(std::max<size_t>(1, num_threads));
   const u64 log_batch = 18;
   const bool use_mod2f4_ot = true;
 
-  SsoprfResult result;
-  result.share.assign(input_size, 0);
   if (n == 0) {
-    return result;
+    return 0;
   }
 
   {
@@ -350,17 +359,32 @@ inline SsoprfResult RunSsoprfSenderRoleSingle(size_t input_size,
   FlushSsoprfSocket(sock, address, "sender");
 
   for (u64 i = 0; i < n; ++i) {
-    result.share[i] = BlockToU128(share_k[i]);
+    out_share[i] = BlockToU128(share_k[i]);
   }
-  result.bytes =
+  const size_t bytes =
       static_cast<size_t>(sock.bytesSent() + sock.bytesReceived());
   {
     std::ostringstream oss;
     oss << "sender single done address=" << address << ", bytes="
-        << result.bytes;
+        << bytes;
     SsoprfDebugLog(oss.str());
   }
   static_cast<void>(work);
+  return bytes;
+}
+
+inline SsoprfResult RunSsoprfSenderRoleSingle(size_t input_size,
+                                              uint128_t key_seed,
+                                              const std::string& address,
+                                              size_t num_threads = 1,
+                                              bool server = true) {
+  SsoprfResult result;
+  result.share.assign(input_size, 0);
+  if (input_size == 0) {
+    return result;
+  }
+  result.bytes = RunSsoprfSenderRoleSingleInto(
+      input_size, key_seed, result.share.data(), address, num_threads, server);
   return result;
 }
 
@@ -381,7 +405,9 @@ inline SsoprfResult RunSsoprfReceiverRole(const std::vector<uint128_t>& xs,
     return RunSsoprfReceiverRoleSingle(xs, address, 1, server);
   }
 
-  std::vector<std::future<SsoprfResult>> jobs;
+  SsoprfResult result;
+  result.share.assign(xs.size(), 0);
+  std::vector<std::future<size_t>> jobs;
   jobs.reserve(shard_count);
   std::vector<size_t> offsets(shard_count + 1, 0);
   for (size_t shard = 0; shard < shard_count; ++shard) {
@@ -392,7 +418,9 @@ inline SsoprfResult RunSsoprfReceiverRole(const std::vector<uint128_t>& xs,
   for (size_t shard = 0; shard < shard_count; ++shard) {
     const size_t begin = offsets[shard];
     const size_t end = offsets[shard + 1];
-    std::vector<uint128_t> chunk(xs.begin() + begin, xs.begin() + end);
+    const size_t chunk_size = end - begin;
+    const auto* chunk_ptr = xs.data() + begin;
+    auto* share_ptr = result.share.data() + begin;
     const std::string shard_address = MakeSsoprfShardAddress(address, shard);
     {
       std::ostringstream oss;
@@ -400,29 +428,26 @@ inline SsoprfResult RunSsoprfReceiverRole(const std::vector<uint128_t>& xs,
           << ", end=" << end << ", address=" << shard_address;
       SsoprfDebugLog(oss.str());
     }
-    jobs.emplace_back(std::async(std::launch::async,
-                                 [chunk = std::move(chunk), shard_address,
-                                  server]() mutable {
-                                   return RunSsoprfReceiverRoleSingle(
-                                       chunk, shard_address, 1, server);
-                                 }));
+    jobs.emplace_back(std::async(
+        std::launch::async,
+        [chunk_ptr, chunk_size, share_ptr, shard_address, server]() {
+          return RunSsoprfReceiverRoleSingleInto(chunk_ptr, chunk_size, share_ptr,
+                                                 shard_address, 1, server);
+        }));
   }
 
-  SsoprfResult result;
-  result.share.reserve(xs.size());
   for (size_t shard = 0; shard < jobs.size(); ++shard) {
     auto& job = jobs[shard];
-    auto partial = job.get();
+    const size_t partial_bytes = job.get();
+    const size_t chunk_size = offsets[shard + 1] - offsets[shard];
     {
       std::ostringstream oss;
       oss << "receiver shard done shard=" << shard
-          << ", chunk_size=" << partial.share.size()
-          << ", bytes=" << partial.bytes;
+          << ", chunk_size=" << chunk_size
+          << ", bytes=" << partial_bytes;
       SsoprfDebugLog(oss.str());
     }
-    result.bytes += partial.bytes;
-    result.share.insert(result.share.end(), partial.share.begin(),
-                        partial.share.end());
+    result.bytes += partial_bytes;
   }
   {
     std::ostringstream oss;
@@ -450,7 +475,9 @@ inline SsoprfResult RunSsoprfSenderRole(size_t input_size, uint128_t key_seed,
     return RunSsoprfSenderRoleSingle(input_size, key_seed, address, 1, server);
   }
 
-  std::vector<std::future<SsoprfResult>> jobs;
+  SsoprfResult result;
+  result.share.assign(input_size, 0);
+  std::vector<std::future<size_t>> jobs;
   jobs.reserve(shard_count);
   std::vector<size_t> offsets(shard_count + 1, 0);
   for (size_t shard = 0; shard < shard_count; ++shard) {
@@ -461,6 +488,8 @@ inline SsoprfResult RunSsoprfSenderRole(size_t input_size, uint128_t key_seed,
   for (size_t shard = 0; shard < shard_count; ++shard) {
     const size_t begin = offsets[shard];
     const size_t end = offsets[shard + 1];
+    const size_t chunk_size = end - begin;
+    auto* share_ptr = result.share.data() + begin;
     const std::string shard_address = MakeSsoprfShardAddress(address, shard);
     {
       std::ostringstream oss;
@@ -470,27 +499,24 @@ inline SsoprfResult RunSsoprfSenderRole(size_t input_size, uint128_t key_seed,
     }
     jobs.emplace_back(std::async(
         std::launch::async,
-        [chunk_size = end - begin, key_seed, shard_address, server]() {
-          return RunSsoprfSenderRoleSingle(chunk_size, key_seed, shard_address,
-                                           1, server);
+        [chunk_size, key_seed, share_ptr, shard_address, server]() {
+          return RunSsoprfSenderRoleSingleInto(chunk_size, key_seed, share_ptr,
+                                               shard_address, 1, server);
         }));
   }
 
-  SsoprfResult result;
-  result.share.reserve(input_size);
   for (size_t shard = 0; shard < jobs.size(); ++shard) {
     auto& job = jobs[shard];
-    auto partial = job.get();
+    const size_t partial_bytes = job.get();
+    const size_t chunk_size = offsets[shard + 1] - offsets[shard];
     {
       std::ostringstream oss;
       oss << "sender shard done shard=" << shard
-          << ", chunk_size=" << partial.share.size()
-          << ", bytes=" << partial.bytes;
+          << ", chunk_size=" << chunk_size
+          << ", bytes=" << partial_bytes;
       SsoprfDebugLog(oss.str());
     }
-    result.bytes += partial.bytes;
-    result.share.insert(result.share.end(), partial.share.begin(),
-                        partial.share.end());
+    result.bytes += partial_bytes;
   }
   {
     std::ostringstream oss;

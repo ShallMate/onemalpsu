@@ -5,6 +5,8 @@
 #include "libOTe/Base/BaseOT.h"
 #include "libOTe/TwoChooseOne/Iknp/IknpOtExtReceiver.h"
 #include "libOTe/TwoChooseOne/Iknp/IknpOtExtSender.h"
+#include "libOTe/TwoChooseOne/Kos/KosOtExtReceiver.h"
+#include "libOTe/TwoChooseOne/Kos/KosOtExtSender.h"
 
 namespace volePSI {
 
@@ -32,11 +34,11 @@ void SilentTripleGen::init(u64 n, u64 batchSize, u64 numThreads, Mode mode,
 
   for (u64 i = 0; i < mSenderOT.size(); i++) {
     mSenderOT[i].configure(mNumPer, 2, numThreads,
-                           oc::SilentSecType::SemiHonest);
+                           oc::SilentSecType::Malicious);
   }
   for (u64 i = 0; i < mRecverOT.size(); i++) {
     mRecverOT[i].configure(mNumPer, 2, numThreads,
-                           oc::SilentSecType::SemiHonest);
+                           oc::SilentSecType::Malicious);
   }
 }
 
@@ -338,8 +340,8 @@ Proto extend(RequiredBase b, span<std::array<block, 2>> baseMsg,
   auto sendMsg = std::vector<std::array<block, 2>>{};
   auto sendBaseChoice = oc::BitVector{};
   auto sendBaseMsg = std::vector<block>{};
-  auto recvOT = oc::IknpOtExtReceiver{};
-  auto sendOT = oc::IknpOtExtSender{};
+  auto recvOT = oc::KosOtExtReceiver{};
+  auto sendOT = oc::KosOtExtSender{};
 
   if (recvMsgP.size() != b.mRecvChoiceBits.size() ||
       sendMsgP.size() != b.mNumSend) {
@@ -387,8 +389,8 @@ Proto extend(RequiredBase b, oc::BitVector baseChoice, span<block> baseMsg,
   auto recvMsg = std::vector<block>{};
   auto sendMsg = std::vector<std::array<block, 2>>{};
   auto recvBaseMsg = std::vector<std::array<block, 2>>{};
-  auto recvOT = oc::IknpOtExtReceiver{};
-  auto sendOT = oc::IknpOtExtSender{};
+  auto recvOT = oc::KosOtExtReceiver{};
+  auto sendOT = oc::KosOtExtSender{};
 
   if (recvMsgP.size() != b.mRecvChoiceBits.size() ||
       sendMsgP.size() != b.mNumSend) {

@@ -218,14 +218,6 @@ std::vector<uint8_t> ZeroMembership(size_t n) {
   return std::vector<uint8_t>(n, 0);
 }
 
-std::vector<uint8_t> ToByteBits(const std::vector<bool>& bits) {
-  std::vector<uint8_t> out(bits.size(), 0);
-  for (size_t i = 0; i < bits.size(); ++i) {
-    out[i] = static_cast<uint8_t>(bits[i] ? 1U : 0U);
-  }
-  return out;
-}
-
 uint128_t FixedBaxosSeed() {
   return (static_cast<uint128_t>(0x0123456789ABCDEFULL) << 64) |
          static_cast<uint128_t>(0xFEDCBA9876543210ULL);
@@ -253,6 +245,10 @@ ProtocolOptions NormalizePsuOptions(ProtocolOptions options) {
                "ssoprf_address must not be empty");
   YACL_ENFORCE(!options.oprf_address.empty(),
                "oprf_address must not be empty");
+  if (options.ote_backend == OteBackend::kSilent) {
+    YACL_ENFORCE(!options.ote_address.empty(),
+                 "ote_address must not be empty when silent OTE is enabled");
+  }
   return options;
 }
 
@@ -332,6 +328,9 @@ size_t TotalBytes(const CommSnapshot& snapshot) {
 
 struct LocalMembershipShareState {
   std::vector<uint8_t> membership_share;
+  std::vector<uint128_t> ssoprf_share;
+  uint128_t ssoprf_key_seed = 0;
+  bool has_ssoprf_key_seed = false;
   size_t ssoprf_bytes = 0;
   double ssoprf_time_s = 0;
   size_t party_threads = 1;
@@ -359,6 +358,7 @@ PsuResult MakeEmptyPsuResult(std::vector<uint128_t> union_set,
   result.union_set = std::move(union_set);
   result.party_threads = options.party_threads;
   result.okvs_backend = options.okvs_backend;
+  result.ote_backend = options.ote_backend;
   return result;
 }
 
@@ -392,6 +392,16 @@ const char* OkvsBackendName(OkvsBackend okvs_backend) {
       return "baxos";
     case OkvsBackend::kBandOkvs:
       return "bandokvs";
+  }
+  return "unknown";
+}
+
+const char* OteBackendName(OteBackend ote_backend) {
+  switch (ote_backend) {
+    case OteBackend::kKos:
+      return "kos";
+    case OteBackend::kSilent:
+      return "silent";
   }
   return "unknown";
 }
@@ -437,22 +447,18 @@ LocalMembershipShareState RunLinearSsmqrpmtSenderCore(
   }
 
   const size_t peqt_width_bits = PeqtWidthBits(sender_set.size());
-  auto baxos = MakeBaxos(receiver_size, FixedBaxosSeed());
-  auto bandokvs = MakeBandOkvs(receiver_size);
-
-  if (options.okvs_backend == OkvsBackend::kBandOkvs) {
-    YACL_ENFORCE(CpuSupportsAvx512F(),
-                 "bandokvs backend requires AVX-512F support on this machine");
-    std::ostringstream oss;
-    oss << "sender init sender_size=" << sender_set.size()
-        << ", receiver_size=" << receiver_size
-        << ", party_threads=" << options.party_threads
-        << ", peqt_bits=" << peqt_width_bits
-        << ", num_items=" << bandokvs.num_items
-        << ", num_vars=" << bandokvs.num_vars
-        << ", size=" << bandokvs.okvs.Size()
-        << ", band_length=" << bandokvs.band_length;
-    BandOkvsDebugLog(oss.str());
+  if (receiver_size == 0) {
+    ProtocolDebugLog(ctx, "protocol",
+                     "sender skip okvs/peqt for empty receiver set");
+    return LocalMembershipShareState{ZeroMembership(sender_set.size()),
+                                     std::move(ssoprf.share),
+                                     0,
+                                     false,
+                                     ssoprf.bytes,
+                                     ssoprf_time_s,
+                                     options.party_threads,
+                                     peqt_width_bits,
+                                     options.okvs_backend};
   }
 
   ProtocolDebugLog(ctx, "protocol", "sender wait okvs payload");
@@ -462,6 +468,7 @@ LocalMembershipShareState RunLinearSsmqrpmtSenderCore(
                        std::to_string(pbuf.size()));
   std::vector<uint128_t> decoded(sender_set.size(), 0);
   if (options.okvs_backend == OkvsBackend::kBaxos) {
+    auto baxos = MakeBaxos(receiver_size, FixedBaxosSeed());
     ProtocolDebugLog(ctx, "protocol", "sender baxos decode start");
     std::vector<uint128_t> p(baxos.size(), 0);
     YACL_ENFORCE(static_cast<size_t>(pbuf.size()) ==
@@ -472,6 +479,21 @@ LocalMembershipShareState RunLinearSsmqrpmtSenderCore(
                  absl::MakeSpan(p));
     ProtocolDebugLog(ctx, "protocol", "sender baxos decode done");
   } else {
+    auto bandokvs = MakeBandOkvs(receiver_size);
+    YACL_ENFORCE(CpuSupportsAvx512F(),
+                 "bandokvs backend requires AVX-512F support on this machine");
+    {
+      std::ostringstream oss;
+      oss << "sender init sender_size=" << sender_set.size()
+          << ", receiver_size=" << receiver_size
+          << ", party_threads=" << options.party_threads
+          << ", peqt_bits=" << peqt_width_bits
+          << ", num_items=" << bandokvs.num_items
+          << ", num_vars=" << bandokvs.num_vars
+          << ", size=" << bandokvs.okvs.Size()
+          << ", band_length=" << bandokvs.band_length;
+      BandOkvsDebugLog(oss.str());
+    }
     BandOkvsDebugLog("sender received bandokvs payload bytes=" +
                      std::to_string(pbuf.size()));
     std::vector<uint128_t> p(bandokvs.okvs.Size(), 0);
@@ -485,20 +507,24 @@ LocalMembershipShareState RunLinearSsmqrpmtSenderCore(
     BandOkvsDebugLog("sender finished bandokvs decode");
   }
 
-  std::vector<uint128_t> q1(sender_set.size(), 0);
   for (size_t i = 0; i < sender_set.size(); ++i) {
-    q1[i] = ssoprf.share[i] ^ decoded[i];
+    decoded[i] ^= ssoprf.share[i];
   }
 
   ProtocolDebugLog(ctx, "protocol", "sender peqt start");
-  auto membership_share = ToByteBits(peqt::Party(ctx, q1, peqt_width_bits));
+  auto membership_share = peqt::Party(ctx, decoded, peqt_width_bits);
   ProtocolDebugLog(ctx, "protocol", "sender peqt done");
 
-  return LocalMembershipShareState{std::move(membership_share), ssoprf.bytes,
-                                   ssoprf_time_s, options.party_threads,
-                                   peqt_width_bits, options.okvs_backend};
+  return LocalMembershipShareState{std::move(membership_share),
+                                   std::move(ssoprf.share),
+                                   0,
+                                   false,
+                                   ssoprf.bytes,
+                                   ssoprf_time_s,
+                                   options.party_threads,
+                                   peqt_width_bits,
+                                   options.okvs_backend};
 }
-
 LocalMembershipShareState RunLinearSsmqrpmtReceiverCore(
     const std::shared_ptr<yacl::link::Context>& ctx, size_t sender_size,
     const std::vector<uint128_t>& receiver_set,
@@ -529,36 +555,49 @@ LocalMembershipShareState RunLinearSsmqrpmtReceiverCore(
   }
 
   const size_t peqt_width_bits = PeqtWidthBits(sender_size);
+  if (receiver_set.empty()) {
+    ProtocolDebugLog(ctx, "protocol",
+                     "receiver skip okvs/peqt for empty receiver set");
+    return LocalMembershipShareState{ZeroMembership(sender_size),
+                                     std::move(ssoprf.share),
+                                     key_seed,
+                                     true,
+                                     ssoprf.bytes,
+                                     ssoprf_time_s,
+                                     options.party_threads,
+                                     peqt_width_bits,
+                                     options.okvs_backend};
+  }
+
   ProtocolDebugLog(ctx, "protocol", "receiver prf eval start");
   auto receiver_prf =
       EvalAltModPrf(ExpandKey512FromSeed(key_seed), receiver_set);
   ProtocolDebugLog(ctx, "protocol", "receiver prf eval done");
-  auto baxos = MakeBaxos(receiver_set.size(), FixedBaxosSeed());
-  auto bandokvs = MakeBandOkvs(receiver_set.size());
-
-  if (options.okvs_backend == OkvsBackend::kBandOkvs) {
-    YACL_ENFORCE(CpuSupportsAvx512F(),
-                 "bandokvs backend requires AVX-512F support on this machine");
-    std::ostringstream oss;
-    oss << "receiver init sender_size=" << sender_size
-        << ", receiver_size=" << receiver_set.size()
-        << ", party_threads=" << options.party_threads
-        << ", peqt_bits=" << peqt_width_bits
-        << ", num_items=" << bandokvs.num_items
-        << ", num_vars=" << bandokvs.num_vars
-        << ", size=" << bandokvs.okvs.Size()
-        << ", band_length=" << bandokvs.band_length;
-    BandOkvsDebugLog(oss.str());
-  }
 
   std::vector<uint128_t> p;
   if (options.okvs_backend == OkvsBackend::kBaxos) {
+    auto baxos = MakeBaxos(receiver_set.size(), FixedBaxosSeed());
     ProtocolDebugLog(ctx, "protocol", "receiver baxos encode start");
     p.assign(baxos.size(), 0);
     baxos.Solve(absl::MakeSpan(receiver_set), absl::MakeSpan(receiver_prf),
                 absl::MakeSpan(p));
     ProtocolDebugLog(ctx, "protocol", "receiver baxos encode done");
   } else {
+    auto bandokvs = MakeBandOkvs(receiver_set.size());
+    YACL_ENFORCE(CpuSupportsAvx512F(),
+                 "bandokvs backend requires AVX-512F support on this machine");
+    {
+      std::ostringstream oss;
+      oss << "receiver init sender_size=" << sender_size
+          << ", receiver_size=" << receiver_set.size()
+          << ", party_threads=" << options.party_threads
+          << ", peqt_bits=" << peqt_width_bits
+          << ", num_items=" << bandokvs.num_items
+          << ", num_vars=" << bandokvs.num_vars
+          << ", size=" << bandokvs.okvs.Size()
+          << ", band_length=" << bandokvs.band_length;
+      BandOkvsDebugLog(oss.str());
+    }
     BandOkvsDebugLog("receiver starts bandokvs encode");
     p.assign(bandokvs.okvs.Size(), 0);
     const auto encode_begin = std::chrono::steady_clock::now();
@@ -588,15 +627,19 @@ LocalMembershipShareState RunLinearSsmqrpmtReceiverCore(
                  "onemalpsu_okvs");
 
   ProtocolDebugLog(ctx, "protocol", "receiver peqt start");
-  auto membership_share =
-      ToByteBits(peqt::Party(ctx, ssoprf.share, peqt_width_bits));
+  auto membership_share = peqt::Party(ctx, ssoprf.share, peqt_width_bits);
   ProtocolDebugLog(ctx, "protocol", "receiver peqt done");
 
-  return LocalMembershipShareState{std::move(membership_share), ssoprf.bytes,
-                                   ssoprf_time_s, options.party_threads,
-                                   peqt_width_bits, options.okvs_backend};
+  return LocalMembershipShareState{std::move(membership_share),
+                                   std::move(ssoprf.share),
+                                   key_seed,
+                                   true,
+                                   ssoprf.bytes,
+                                   ssoprf_time_s,
+                                   options.party_threads,
+                                   peqt_width_bits,
+                                   options.okvs_backend};
 }
-
 std::optional<ProtocolResult> RunLinearMqrpmtSender(
     const std::shared_ptr<yacl::link::Context>& ctx,
     const std::vector<uint128_t>& sender_set, size_t receiver_size,
@@ -658,12 +701,11 @@ std::optional<ProtocolResult> RunLinearMqrpmtReceiver(
   auto local_state =
       RunLinearSsmqrpmtReceiverCore(ctx, sender_size, receiver_set, options);
   ProtocolDebugLog(ctx, "protocol", "mqrpmt receiver wait eq share");
-  auto other_share = RecvPackedBits(ctx, sender_size, "onemalpsu_eq_share");
+  auto membership = RecvPackedBits(ctx, sender_size, "onemalpsu_eq_share");
   ProtocolDebugLog(ctx, "protocol", "mqrpmt receiver recv eq share done");
 
-  std::vector<uint8_t> membership(sender_size, 0);
   for (size_t i = 0; i < sender_size; ++i) {
-    membership[i] = static_cast<uint8_t>(other_share[i] ^
+    membership[i] = static_cast<uint8_t>(membership[i] ^
                                          local_state.membership_share[i]);
   }
 
@@ -790,46 +832,44 @@ std::optional<PsuResult> RunMaliciousPsuSender(
                        std::to_string(oprf_result.bytes));
 
   size_t peqt_width_bits = PeqtWidthBits(sender_set.size());
+  std::vector<uint128_t> ssoprf_share(sender_set.size(), 0);
   double mqrpmt_time_s = 0;
   size_t mqrpmt_bytes = 0;
   size_t mqrpmt_ssoprf_bytes = 0;
   size_t mqrpmt_link_bytes = 0;
   size_t peqt_bytes = 0;
-  if (receiver_size != 0) {
-    ProtocolDebugLog(ctx, "protocol", "psu sender mqrpmt start");
-    local_comm_stats::Reset();
-    const auto mqrpmt_comm_begin = TakeCommSnapshot(ctx);
-    auto mqrpmt_begin = std::chrono::steady_clock::now();
-    auto mqrpmt_state = RunLinearSsmqrpmtSenderCore(ctx, oprf_result.outputs,
-                                                    receiver_size, options);
-    SendPackedBits(ctx, mqrpmt_state.membership_share, kPsuEqShareTag);
-    const auto mqrpmt_comm_end = TakeCommSnapshot(ctx);
-    auto mqrpmt_end = std::chrono::steady_clock::now();
-    const auto mqrpmt_comm =
-        DiffCommSnapshot(mqrpmt_comm_begin, mqrpmt_comm_end);
-    mqrpmt_time_s =
-        std::chrono::duration<double>(mqrpmt_end - mqrpmt_begin).count();
-    peqt_width_bits = mqrpmt_state.peqt_width_bits;
-    mqrpmt_ssoprf_bytes = mqrpmt_state.ssoprf_bytes;
-    mqrpmt_link_bytes = LinkBytes(mqrpmt_comm);
-    peqt_bytes = LocalBytes(mqrpmt_comm);
-    mqrpmt_bytes = mqrpmt_ssoprf_bytes + TotalBytes(mqrpmt_comm);
-    ProtocolDebugLog(ctx, "protocol",
-                     "psu sender mqrpmt done elapsed_s=" +
-                         std::to_string(mqrpmt_time_s) + ", total_bytes=" +
-                         std::to_string(mqrpmt_bytes) + ", ssoprf_bytes=" +
-                         std::to_string(mqrpmt_ssoprf_bytes) +
-                         ", link_bytes=" +
-                         std::to_string(mqrpmt_link_bytes) +
-                         ", peqt_bytes=" + std::to_string(peqt_bytes));
-  } else {
-    ProtocolDebugLog(ctx, "protocol", "psu sender skip mqrpmt for empty Y");
-  }
+  ProtocolDebugLog(ctx, "protocol", "psu sender mqrpmt start");
+  local_comm_stats::Reset();
+  const auto mqrpmt_comm_begin = TakeCommSnapshot(ctx);
+  auto mqrpmt_begin = std::chrono::steady_clock::now();
+  auto mqrpmt_state = RunLinearSsmqrpmtSenderCore(ctx, oprf_result.outputs,
+                                                  receiver_size, options);
+  ssoprf_share = std::move(mqrpmt_state.ssoprf_share);
+  SendPackedBits(ctx, mqrpmt_state.membership_share, kPsuEqShareTag);
+  const auto mqrpmt_comm_end = TakeCommSnapshot(ctx);
+  auto mqrpmt_end = std::chrono::steady_clock::now();
+  const auto mqrpmt_comm =
+      DiffCommSnapshot(mqrpmt_comm_begin, mqrpmt_comm_end);
+  mqrpmt_time_s =
+      std::chrono::duration<double>(mqrpmt_end - mqrpmt_begin).count();
+  peqt_width_bits = mqrpmt_state.peqt_width_bits;
+  mqrpmt_ssoprf_bytes = mqrpmt_state.ssoprf_bytes;
+  mqrpmt_link_bytes = LinkBytes(mqrpmt_comm);
+  peqt_bytes = LocalBytes(mqrpmt_comm);
+  mqrpmt_bytes = mqrpmt_ssoprf_bytes + TotalBytes(mqrpmt_comm);
+  ProtocolDebugLog(ctx, "protocol",
+                   "psu sender mqrpmt done elapsed_s=" +
+                       std::to_string(mqrpmt_time_s) + ", total_bytes=" +
+                       std::to_string(mqrpmt_bytes) + ", ssoprf_bytes=" +
+                       std::to_string(mqrpmt_ssoprf_bytes) +
+                       ", link_bytes=" +
+                       std::to_string(mqrpmt_link_bytes) +
+                       ", peqt_bytes=" + std::to_string(peqt_bytes));
 
   ProtocolDebugLog(ctx, "protocol", "psu sender ote start");
   auto final_ot_begin = std::chrono::steady_clock::now();
-  auto final_ot_result =
-      ote::RunSenderRole(ctx, sender_set, oprf_result.outputs);
+  auto final_ot_result = ote::RunSenderRole(
+      ctx, sender_set, oprf_result.outputs, ssoprf_share, options);
   auto final_ot_end = std::chrono::steady_clock::now();
   const double final_ot_time_s =
       std::chrono::duration<double>(final_ot_end - final_ot_begin).count();
@@ -859,6 +899,7 @@ std::optional<PsuResult> RunMaliciousPsuSender(
   result.party_threads = options.party_threads;
   result.peqt_width_bits = peqt_width_bits;
   result.okvs_backend = options.okvs_backend;
+  result.ote_backend = options.ote_backend;
   result.variant = PsuVariant::kClassic;
   ProtocolDebugLog(ctx, "protocol",
                    "psu sender done total_bytes=" +
@@ -866,7 +907,6 @@ std::optional<PsuResult> RunMaliciousPsuSender(
                        std::to_string(total_time_s));
   return result;
 }
-
 std::optional<PsuResult> RunMaliciousPsuReceiver(
     const std::shared_ptr<yacl::link::Context>& ctx, size_t sender_size,
     const std::vector<uint128_t>& receiver_set,
@@ -900,50 +940,52 @@ std::optional<PsuResult> RunMaliciousPsuReceiver(
                        std::to_string(oprf_state.bytes));
 
   std::vector<uint8_t> membership(sender_size, 0);
+  std::vector<uint128_t> ssoprf_share(sender_size, 0);
+  uint128_t ssoprf_key_seed = 0;
   size_t peqt_width_bits = PeqtWidthBits(sender_size);
   double mqrpmt_time_s = 0;
   size_t mqrpmt_bytes = 0;
   size_t mqrpmt_ssoprf_bytes = 0;
   size_t mqrpmt_link_bytes = 0;
   size_t peqt_bytes = 0;
-  if (!receiver_set.empty()) {
-    ProtocolDebugLog(ctx, "protocol", "psu receiver mqrpmt start");
-    local_comm_stats::Reset();
-    const auto mqrpmt_comm_begin = TakeCommSnapshot(ctx);
-    auto mqrpmt_begin = std::chrono::steady_clock::now();
-    auto mqrpmt_state = RunLinearSsmqrpmtReceiverCore(
-        ctx, sender_size, oprf_state.outputs, options);
-    auto other_share = RecvPackedBits(ctx, sender_size, kPsuEqShareTag);
-    const auto mqrpmt_comm_end = TakeCommSnapshot(ctx);
-    auto mqrpmt_end = std::chrono::steady_clock::now();
-    const auto mqrpmt_comm =
-        DiffCommSnapshot(mqrpmt_comm_begin, mqrpmt_comm_end);
-    mqrpmt_time_s =
-        std::chrono::duration<double>(mqrpmt_end - mqrpmt_begin).count();
-    peqt_width_bits = mqrpmt_state.peqt_width_bits;
-    mqrpmt_ssoprf_bytes = mqrpmt_state.ssoprf_bytes;
-    mqrpmt_link_bytes = LinkBytes(mqrpmt_comm);
-    peqt_bytes = LocalBytes(mqrpmt_comm);
-    mqrpmt_bytes = mqrpmt_ssoprf_bytes + TotalBytes(mqrpmt_comm);
-    for (size_t i = 0; i < sender_size; ++i) {
-      membership[i] = static_cast<uint8_t>(other_share[i] ^
-                                           mqrpmt_state.membership_share[i]);
-    }
-    ProtocolDebugLog(ctx, "protocol",
-                     "psu receiver mqrpmt done elapsed_s=" +
-                         std::to_string(mqrpmt_time_s) + ", total_bytes=" +
-                         std::to_string(mqrpmt_bytes) + ", ssoprf_bytes=" +
-                         std::to_string(mqrpmt_ssoprf_bytes) +
-                         ", link_bytes=" +
-                         std::to_string(mqrpmt_link_bytes) +
-                         ", peqt_bytes=" + std::to_string(peqt_bytes));
-  } else {
-    ProtocolDebugLog(ctx, "protocol", "psu receiver skip mqrpmt for empty Y");
+  ProtocolDebugLog(ctx, "protocol", "psu receiver mqrpmt start");
+  local_comm_stats::Reset();
+  const auto mqrpmt_comm_begin = TakeCommSnapshot(ctx);
+  auto mqrpmt_begin = std::chrono::steady_clock::now();
+  auto mqrpmt_state = RunLinearSsmqrpmtReceiverCore(
+      ctx, sender_size, oprf_state.outputs, options);
+  YACL_ENFORCE(mqrpmt_state.has_ssoprf_key_seed,
+               "receiver missing ssoprf verification key");
+  ssoprf_share = std::move(mqrpmt_state.ssoprf_share);
+  ssoprf_key_seed = mqrpmt_state.ssoprf_key_seed;
+  auto other_share = RecvPackedBits(ctx, sender_size, kPsuEqShareTag);
+  const auto mqrpmt_comm_end = TakeCommSnapshot(ctx);
+  auto mqrpmt_end = std::chrono::steady_clock::now();
+  const auto mqrpmt_comm =
+      DiffCommSnapshot(mqrpmt_comm_begin, mqrpmt_comm_end);
+  mqrpmt_time_s =
+      std::chrono::duration<double>(mqrpmt_end - mqrpmt_begin).count();
+  peqt_width_bits = mqrpmt_state.peqt_width_bits;
+  mqrpmt_ssoprf_bytes = mqrpmt_state.ssoprf_bytes;
+  mqrpmt_link_bytes = LinkBytes(mqrpmt_comm);
+  peqt_bytes = LocalBytes(mqrpmt_comm);
+  mqrpmt_bytes = mqrpmt_ssoprf_bytes + TotalBytes(mqrpmt_comm);
+  for (size_t i = 0; i < sender_size; ++i) {
+    membership[i] = static_cast<uint8_t>(other_share[i] ^
+                                         mqrpmt_state.membership_share[i]);
   }
+  ProtocolDebugLog(ctx, "protocol",
+                   "psu receiver mqrpmt done elapsed_s=" +
+                       std::to_string(mqrpmt_time_s) + ", total_bytes=" +
+                       std::to_string(mqrpmt_bytes) + ", ssoprf_bytes=" +
+                       std::to_string(mqrpmt_ssoprf_bytes) +
+                       ", link_bytes=" +
+                       std::to_string(mqrpmt_link_bytes) +
+                       ", peqt_bytes=" + std::to_string(peqt_bytes));
 
   ProtocolDebugLog(ctx, "protocol", "psu receiver ote start");
   auto final_ot_begin = std::chrono::steady_clock::now();
-  auto final_ot_result = ote::RunReceiverRole(ctx, membership);
+  auto final_ot_result = ote::RunReceiverRole(ctx, membership, options);
   auto final_ot_end = std::chrono::steady_clock::now();
   const double final_ot_time_s =
       std::chrono::duration<double>(final_ot_end - final_ot_begin).count();
@@ -954,11 +996,16 @@ std::optional<PsuResult> RunMaliciousPsuReceiver(
 
   ProtocolDebugLog(ctx, "protocol", "psu receiver verify start");
   auto verified_tags = oprf::Eval(oprf_state, final_ot_result.values);
+  auto verified_ssoprf_tags =
+      EvalAltModPrf(ExpandKey512FromSeed(ssoprf_key_seed),
+                    final_ot_result.tags);
   std::vector<uint128_t> sender_candidates;
   sender_candidates.reserve(sender_size);
   for (size_t i = 0; i < sender_size; ++i) {
     if ((membership[i] & 1U) == 0U &&
-        verified_tags[i] == final_ot_result.tags[i]) {
+        verified_tags[i] == final_ot_result.tags[i] &&
+        (final_ot_result.aux_shares[i] ^ ssoprf_share[i]) ==
+            verified_ssoprf_tags[i]) {
       sender_candidates.push_back(final_ot_result.values[i]);
     }
   }
@@ -989,6 +1036,7 @@ std::optional<PsuResult> RunMaliciousPsuReceiver(
   result.party_threads = options.party_threads;
   result.peqt_width_bits = peqt_width_bits;
   result.okvs_backend = options.okvs_backend;
+  result.ote_backend = options.ote_backend;
   result.variant = PsuVariant::kClassic;
   ProtocolDebugLog(ctx, "protocol",
                    "psu receiver done total_bytes=" +
@@ -996,7 +1044,6 @@ std::optional<PsuResult> RunMaliciousPsuReceiver(
                        std::to_string(total_time_s));
   return result;
 }
-
 std::optional<PsuResult> RunMaliciousPsuEqoteSender(
     const std::shared_ptr<yacl::link::Context>& ctx,
     const std::vector<uint128_t>& sender_set, size_t receiver_size,
@@ -1030,46 +1077,45 @@ std::optional<PsuResult> RunMaliciousPsuEqoteSender(
 
   size_t peqt_width_bits = PeqtWidthBits(sender_set.size());
   std::vector<uint8_t> membership_share(sender_set.size(), 0);
+  std::vector<uint128_t> ssoprf_share(sender_set.size(), 0);
   double mqrpmt_time_s = 0;
   size_t mqrpmt_bytes = 0;
   size_t mqrpmt_ssoprf_bytes = 0;
   size_t mqrpmt_link_bytes = 0;
   size_t peqt_bytes = 0;
-  if (receiver_size != 0) {
-    ProtocolDebugLog(ctx, "protocol", "psu sender mqrpmt start");
-    local_comm_stats::Reset();
-    const auto mqrpmt_comm_begin = TakeCommSnapshot(ctx);
-    auto mqrpmt_begin = std::chrono::steady_clock::now();
-    auto mqrpmt_state = RunLinearSsmqrpmtSenderCore(ctx, oprf_result.outputs,
-                                                    receiver_size, options);
-    membership_share = mqrpmt_state.membership_share;
-    const auto mqrpmt_comm_end = TakeCommSnapshot(ctx);
-    auto mqrpmt_end = std::chrono::steady_clock::now();
-    const auto mqrpmt_comm =
-        DiffCommSnapshot(mqrpmt_comm_begin, mqrpmt_comm_end);
-    mqrpmt_time_s =
-        std::chrono::duration<double>(mqrpmt_end - mqrpmt_begin).count();
-    peqt_width_bits = mqrpmt_state.peqt_width_bits;
-    mqrpmt_ssoprf_bytes = mqrpmt_state.ssoprf_bytes;
-    mqrpmt_link_bytes = LinkBytes(mqrpmt_comm);
-    peqt_bytes = LocalBytes(mqrpmt_comm);
-    mqrpmt_bytes = mqrpmt_ssoprf_bytes + TotalBytes(mqrpmt_comm);
-    ProtocolDebugLog(ctx, "protocol",
-                     "psu sender mqrpmt done elapsed_s=" +
-                         std::to_string(mqrpmt_time_s) + ", total_bytes=" +
-                         std::to_string(mqrpmt_bytes) + ", ssoprf_bytes=" +
-                         std::to_string(mqrpmt_ssoprf_bytes) +
-                         ", link_bytes=" +
-                         std::to_string(mqrpmt_link_bytes) +
-                         ", peqt_bytes=" + std::to_string(peqt_bytes));
-  } else {
-    ProtocolDebugLog(ctx, "protocol", "psu sender skip mqrpmt for empty Y");
-  }
+  ProtocolDebugLog(ctx, "protocol", "psu sender mqrpmt start");
+  local_comm_stats::Reset();
+  const auto mqrpmt_comm_begin = TakeCommSnapshot(ctx);
+  auto mqrpmt_begin = std::chrono::steady_clock::now();
+  auto mqrpmt_state = RunLinearSsmqrpmtSenderCore(ctx, oprf_result.outputs,
+                                                  receiver_size, options);
+  membership_share = std::move(mqrpmt_state.membership_share);
+  ssoprf_share = std::move(mqrpmt_state.ssoprf_share);
+  const auto mqrpmt_comm_end = TakeCommSnapshot(ctx);
+  auto mqrpmt_end = std::chrono::steady_clock::now();
+  const auto mqrpmt_comm =
+      DiffCommSnapshot(mqrpmt_comm_begin, mqrpmt_comm_end);
+  mqrpmt_time_s =
+      std::chrono::duration<double>(mqrpmt_end - mqrpmt_begin).count();
+  peqt_width_bits = mqrpmt_state.peqt_width_bits;
+  mqrpmt_ssoprf_bytes = mqrpmt_state.ssoprf_bytes;
+  mqrpmt_link_bytes = LinkBytes(mqrpmt_comm);
+  peqt_bytes = LocalBytes(mqrpmt_comm);
+  mqrpmt_bytes = mqrpmt_ssoprf_bytes + TotalBytes(mqrpmt_comm);
+  ProtocolDebugLog(ctx, "protocol",
+                   "psu sender mqrpmt done elapsed_s=" +
+                       std::to_string(mqrpmt_time_s) + ", total_bytes=" +
+                       std::to_string(mqrpmt_bytes) + ", ssoprf_bytes=" +
+                       std::to_string(mqrpmt_ssoprf_bytes) +
+                       ", link_bytes=" +
+                       std::to_string(mqrpmt_link_bytes) +
+                       ", peqt_bytes=" + std::to_string(peqt_bytes));
 
   ProtocolDebugLog(ctx, "protocol", "psu sender eqote start");
   auto eqote_begin = std::chrono::steady_clock::now();
-  auto eqote_result = ote::RunEqSenderRole(ctx, sender_set, oprf_result.outputs,
-                                           membership_share);
+  auto eqote_result = ote::RunEqSenderRole(
+      ctx, sender_set, oprf_result.outputs, ssoprf_share, membership_share,
+      options);
   auto eqote_end = std::chrono::steady_clock::now();
   const double eqote_time_s =
       std::chrono::duration<double>(eqote_end - eqote_begin).count();
@@ -1099,6 +1145,7 @@ std::optional<PsuResult> RunMaliciousPsuEqoteSender(
   result.party_threads = options.party_threads;
   result.peqt_width_bits = peqt_width_bits;
   result.okvs_backend = options.okvs_backend;
+  result.ote_backend = options.ote_backend;
   result.variant = PsuVariant::kEqote;
   ProtocolDebugLog(ctx, "protocol",
                    "psu sender done total_bytes=" +
@@ -1106,7 +1153,6 @@ std::optional<PsuResult> RunMaliciousPsuEqoteSender(
                        std::to_string(total_time_s));
   return result;
 }
-
 std::optional<PsuResult> RunMaliciousPsuEqoteReceiver(
     const std::shared_ptr<yacl::link::Context>& ctx, size_t sender_size,
     const std::vector<uint128_t>& receiver_set,
@@ -1140,46 +1186,49 @@ std::optional<PsuResult> RunMaliciousPsuEqoteReceiver(
                        std::to_string(oprf_state.bytes));
 
   std::vector<uint8_t> membership_share(sender_size, 0);
+  std::vector<uint128_t> ssoprf_share(sender_size, 0);
+  uint128_t ssoprf_key_seed = 0;
   size_t peqt_width_bits = PeqtWidthBits(sender_size);
   double mqrpmt_time_s = 0;
   size_t mqrpmt_bytes = 0;
   size_t mqrpmt_ssoprf_bytes = 0;
   size_t mqrpmt_link_bytes = 0;
   size_t peqt_bytes = 0;
-  if (!receiver_set.empty()) {
-    ProtocolDebugLog(ctx, "protocol", "psu receiver mqrpmt start");
-    local_comm_stats::Reset();
-    const auto mqrpmt_comm_begin = TakeCommSnapshot(ctx);
-    auto mqrpmt_begin = std::chrono::steady_clock::now();
-    auto mqrpmt_state = RunLinearSsmqrpmtReceiverCore(
-        ctx, sender_size, oprf_state.outputs, options);
-    membership_share = mqrpmt_state.membership_share;
-    const auto mqrpmt_comm_end = TakeCommSnapshot(ctx);
-    auto mqrpmt_end = std::chrono::steady_clock::now();
-    const auto mqrpmt_comm =
-        DiffCommSnapshot(mqrpmt_comm_begin, mqrpmt_comm_end);
-    mqrpmt_time_s =
-        std::chrono::duration<double>(mqrpmt_end - mqrpmt_begin).count();
-    peqt_width_bits = mqrpmt_state.peqt_width_bits;
-    mqrpmt_ssoprf_bytes = mqrpmt_state.ssoprf_bytes;
-    mqrpmt_link_bytes = LinkBytes(mqrpmt_comm);
-    peqt_bytes = LocalBytes(mqrpmt_comm);
-    mqrpmt_bytes = mqrpmt_ssoprf_bytes + TotalBytes(mqrpmt_comm);
-    ProtocolDebugLog(ctx, "protocol",
-                     "psu receiver mqrpmt done elapsed_s=" +
-                         std::to_string(mqrpmt_time_s) + ", total_bytes=" +
-                         std::to_string(mqrpmt_bytes) + ", ssoprf_bytes=" +
-                         std::to_string(mqrpmt_ssoprf_bytes) +
-                         ", link_bytes=" +
-                         std::to_string(mqrpmt_link_bytes) +
-                         ", peqt_bytes=" + std::to_string(peqt_bytes));
-  } else {
-    ProtocolDebugLog(ctx, "protocol", "psu receiver skip mqrpmt for empty Y");
-  }
+  ProtocolDebugLog(ctx, "protocol", "psu receiver mqrpmt start");
+  local_comm_stats::Reset();
+  const auto mqrpmt_comm_begin = TakeCommSnapshot(ctx);
+  auto mqrpmt_begin = std::chrono::steady_clock::now();
+  auto mqrpmt_state = RunLinearSsmqrpmtReceiverCore(
+      ctx, sender_size, oprf_state.outputs, options);
+  YACL_ENFORCE(mqrpmt_state.has_ssoprf_key_seed,
+               "receiver missing ssoprf verification key");
+  membership_share = std::move(mqrpmt_state.membership_share);
+  ssoprf_share = std::move(mqrpmt_state.ssoprf_share);
+  ssoprf_key_seed = mqrpmt_state.ssoprf_key_seed;
+  const auto mqrpmt_comm_end = TakeCommSnapshot(ctx);
+  auto mqrpmt_end = std::chrono::steady_clock::now();
+  const auto mqrpmt_comm =
+      DiffCommSnapshot(mqrpmt_comm_begin, mqrpmt_comm_end);
+  mqrpmt_time_s =
+      std::chrono::duration<double>(mqrpmt_end - mqrpmt_begin).count();
+  peqt_width_bits = mqrpmt_state.peqt_width_bits;
+  mqrpmt_ssoprf_bytes = mqrpmt_state.ssoprf_bytes;
+  mqrpmt_link_bytes = LinkBytes(mqrpmt_comm);
+  peqt_bytes = LocalBytes(mqrpmt_comm);
+  mqrpmt_bytes = mqrpmt_ssoprf_bytes + TotalBytes(mqrpmt_comm);
+  ProtocolDebugLog(ctx, "protocol",
+                   "psu receiver mqrpmt done elapsed_s=" +
+                       std::to_string(mqrpmt_time_s) + ", total_bytes=" +
+                       std::to_string(mqrpmt_bytes) + ", ssoprf_bytes=" +
+                       std::to_string(mqrpmt_ssoprf_bytes) +
+                       ", link_bytes=" +
+                       std::to_string(mqrpmt_link_bytes) +
+                       ", peqt_bytes=" + std::to_string(peqt_bytes));
 
   ProtocolDebugLog(ctx, "protocol", "psu receiver eqote start");
   auto eqote_begin = std::chrono::steady_clock::now();
-  auto eqote_result = ote::RunEqReceiverRole(ctx, membership_share);
+  auto eqote_result =
+      ote::RunEqReceiverRole(ctx, membership_share, options);
   auto eqote_end = std::chrono::steady_clock::now();
   const double eqote_time_s =
       std::chrono::duration<double>(eqote_end - eqote_begin).count();
@@ -1190,10 +1239,14 @@ std::optional<PsuResult> RunMaliciousPsuEqoteReceiver(
 
   ProtocolDebugLog(ctx, "protocol", "psu receiver verify start");
   auto verified_tags = oprf::Eval(oprf_state, eqote_result.values);
+  auto verified_ssoprf_tags =
+      EvalAltModPrf(ExpandKey512FromSeed(ssoprf_key_seed), eqote_result.tags);
   std::vector<uint128_t> sender_candidates;
   sender_candidates.reserve(sender_size);
   for (size_t i = 0; i < sender_size; ++i) {
-    if (verified_tags[i] == eqote_result.tags[i]) {
+    if (verified_tags[i] == eqote_result.tags[i] &&
+        (eqote_result.aux_shares[i] ^ ssoprf_share[i]) ==
+            verified_ssoprf_tags[i]) {
       sender_candidates.push_back(eqote_result.values[i]);
     }
   }
@@ -1224,6 +1277,7 @@ std::optional<PsuResult> RunMaliciousPsuEqoteReceiver(
   result.party_threads = options.party_threads;
   result.peqt_width_bits = peqt_width_bits;
   result.okvs_backend = options.okvs_backend;
+  result.ote_backend = options.ote_backend;
   result.variant = PsuVariant::kEqote;
   ProtocolDebugLog(ctx, "protocol",
                    "psu receiver done total_bytes=" +
@@ -1231,7 +1285,6 @@ std::optional<PsuResult> RunMaliciousPsuEqoteReceiver(
                        std::to_string(total_time_s));
   return result;
 }
-
 std::optional<PsuResult> RunSemiHonestPsuSender(
     const std::shared_ptr<yacl::link::Context>& ctx,
     const std::vector<uint128_t>& sender_set, size_t receiver_size,
@@ -1265,7 +1318,7 @@ std::optional<PsuResult> RunSemiHonestPsuSender(
     auto mqrpmt_begin = std::chrono::steady_clock::now();
     auto mqrpmt_state =
         RunLinearSsmqrpmtSenderCore(ctx, sender_set, receiver_size, options);
-    membership_share = mqrpmt_state.membership_share;
+    membership_share = std::move(mqrpmt_state.membership_share);
     const auto mqrpmt_comm_end = TakeCommSnapshot(ctx);
     auto mqrpmt_end = std::chrono::steady_clock::now();
     const auto mqrpmt_comm =
@@ -1362,7 +1415,7 @@ std::optional<PsuResult> RunSemiHonestPsuReceiver(
     auto mqrpmt_begin = std::chrono::steady_clock::now();
     auto mqrpmt_state =
         RunLinearSsmqrpmtReceiverCore(ctx, sender_size, receiver_set, options);
-    membership_share = mqrpmt_state.membership_share;
+    membership_share = std::move(mqrpmt_state.membership_share);
     const auto mqrpmt_comm_end = TakeCommSnapshot(ctx);
     auto mqrpmt_end = std::chrono::steady_clock::now();
     const auto mqrpmt_comm =

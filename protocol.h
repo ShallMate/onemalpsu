@@ -23,11 +23,18 @@ enum class PsuVariant {
   kSemiHonestEqote = 2,
 };
 
+enum class OteBackend {
+  kKos = 0,
+  kSilent = 1,
+};
+
 struct ProtocolOptions {
   OkvsBackend okvs_backend = OkvsBackend::kBaxos;
   size_t party_threads = 1;
+  OteBackend ote_backend = OteBackend::kKos;
   std::string ssoprf_address;
   std::string oprf_address;
+  std::string ote_address;
 };
 
 struct ProtocolResult {
@@ -68,6 +75,7 @@ struct PsuResult {
   size_t party_threads = 1;
   size_t peqt_width_bits = 0;
   OkvsBackend okvs_backend = OkvsBackend::kBaxos;
+  OteBackend ote_backend = OteBackend::kKos;
   PsuVariant variant = PsuVariant::kClassic;
 };
 
@@ -117,6 +125,8 @@ std::optional<PsuResult> RunSemiHonestPsuReceiver(
     const std::vector<uint128_t>& receiver_set, const ProtocolOptions& options);
 
 const char* OkvsBackendName(OkvsBackend okvs_backend);
+
+const char* OteBackendName(OteBackend ote_backend);
 
 const char* PsuVariantName(PsuVariant variant);
 

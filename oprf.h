@@ -52,17 +52,19 @@ inline uint128_t BlockToU128(const oc::block& b) {
 }
 
 inline std::vector<oc::block> ToBlocks(const std::vector<uint128_t>& values) {
+  static_assert(sizeof(oc::block) == sizeof(uint128_t));
   std::vector<oc::block> out(values.size());
-  for (size_t i = 0; i < values.size(); ++i) {
-    out[i] = U128ToBlock(values[i]);
+  if (!values.empty()) {
+    std::memcpy(out.data(), values.data(), values.size() * sizeof(uint128_t));
   }
   return out;
 }
 
 inline std::vector<uint128_t> ToU128(const std::vector<oc::block>& values) {
+  static_assert(sizeof(oc::block) == sizeof(uint128_t));
   std::vector<uint128_t> out(values.size(), 0);
-  for (size_t i = 0; i < values.size(); ++i) {
-    out[i] = BlockToU128(values[i]);
+  if (!values.empty()) {
+    std::memcpy(out.data(), values.data(), values.size() * sizeof(oc::block));
   }
   return out;
 }

@@ -3,12 +3,13 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 [--debug] [mqrpmt|ssmqrpmt|psu|psu_eqote|sh_psu|pso_cardinality|pso_intersection|pso_cardsum|pso_secret_share] [sender_log2 receiver_log2 party_threads]" >&2
-  echo "   or: $0 [--debug] [--sender-size=N] [--receiver-size=N] [--party-threads=N] [mqrpmt|ssmqrpmt|psu|psu_eqote|sh_psu|pso_cardinality|pso_intersection|pso_cardsum|pso_secret_share]" >&2
+  echo "Usage: $0 [--debug] [--ote-backend=kos|silent] [mqrpmt|ssmqrpmt|psu|psu_eqote|sh_psu|pso_cardinality|pso_intersection|pso_cardsum|pso_secret_share] [sender_log2 receiver_log2 party_threads]" >&2
+  echo "   or: $0 [--debug] [--sender-size=N] [--receiver-size=N] [--party-threads=N] [--ote-backend=kos|silent] [mqrpmt|ssmqrpmt|psu|psu_eqote|sh_psu|pso_cardinality|pso_intersection|pso_cardsum|pso_secret_share]" >&2
 }
 
 debug_enabled=0
 protocol="pso_cardinality"
+size_args=()
 extra_args=()
 short_args=()
 
@@ -36,10 +37,22 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --sender-size=*|--receiver-size=*|--party-threads=*)
-      extra_args+=("$arg")
+      size_args+=("$arg")
       shift
       ;;
     --sender-size|--receiver-size|--party-threads)
+      if [[ $# -lt 2 ]]; then
+        usage
+        exit 1
+      fi
+      size_args+=("$arg" "$2")
+      shift 2
+      ;;
+    --ote-backend=*)
+      extra_args+=("$arg")
+      shift
+      ;;
+    --ote-backend)
       if [[ $# -lt 2 ]]; then
         usage
         exit 1
@@ -79,7 +92,7 @@ if [[ ${#short_args[@]} -ne 0 && ${#short_args[@]} -ne 3 ]]; then
   exit 1
 fi
 
-if [[ ${#short_args[@]} -ne 0 && ${#extra_args[@]} -ne 0 ]]; then
+if [[ ${#short_args[@]} -ne 0 && ${#size_args[@]} -ne 0 ]]; then
   echo "do not mix short positional sizes with --sender-size/--receiver-size/--party-threads" >&2
   exit 1
 fi
@@ -134,6 +147,9 @@ run_with_prefix() {
 echo "protocol=${protocol}"
 echo "sender_bin=${sender_bin}"
 echo "receiver_bin=${receiver_bin}"
+if [[ ${#size_args[@]} -gt 0 ]]; then
+  echo "size_args=${size_args[*]}"
+fi
 if [[ ${#extra_args[@]} -gt 0 ]]; then
   echo "extra_args=${extra_args[*]}"
 fi
@@ -145,8 +161,8 @@ if [[ ${debug_enabled} -eq 1 ]]; then
   echo "ONEMALPSU_DEBUG=${ONEMALPSU_DEBUG}"
 fi
 
-run_with_prefix sender_pid sender "${sender_bin}" "--protocol=${protocol}" "${short_args[@]}" "${extra_args[@]}"
-run_with_prefix receiver_pid receiver "${receiver_bin}" "--protocol=${protocol}" "${short_args[@]}" "${extra_args[@]}"
+run_with_prefix sender_pid sender "${sender_bin}" "--protocol=${protocol}" "${short_args[@]}" "${size_args[@]}" "${extra_args[@]}"
+run_with_prefix receiver_pid receiver "${receiver_bin}" "--protocol=${protocol}" "${short_args[@]}" "${size_args[@]}" "${extra_args[@]}"
 
 set +e
 wait -n "${sender_pid}" "${receiver_pid}"
