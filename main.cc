@@ -24,7 +24,7 @@ constexpr size_t kDefaultReceiverSize = 1 << 12;
 constexpr size_t kDefaultPartyThreads = 1;
 constexpr size_t kDefaultIntersection = 700;
 constexpr size_t kSizeBits = sizeof(size_t) * 8;
-constexpr auto kOkvsBackend = examples::onemalpsu::OkvsBackend::kBaxos;
+constexpr auto kOkvsBackend = examples::onemalpsu::OkvsBackend::kBandOkvs;
 constexpr char kRank0Address[] = "127.0.0.1:13001";
 constexpr char kRank1Address[] = "127.0.0.1:13002";
 constexpr char kSsoprfAddress[] = "127.0.0.1:13003";
@@ -52,7 +52,7 @@ struct DemoConfig {
   size_t party_threads = kDefaultPartyThreads;
   size_t intersection = kDefaultIntersection;
   examples::onemalpsu::OteBackend ote_backend =
-      examples::onemalpsu::OteBackend::kKos;
+      examples::onemalpsu::OteBackend::kSilent;
 };
 
 DemoConfig gConfig;

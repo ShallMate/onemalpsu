@@ -1,0 +1,5 @@
+*.sh
+*.log
+/log/
+/logs/
+/results/

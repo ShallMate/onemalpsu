@@ -50,6 +50,7 @@ COMMON_DEPS = [
     "//yacl/link:context",
     "//yacl/link:factory",
     "//yacl/utils:parallel",
+    "@local_secure_join_usr//:headers",
 ] + select({
     "@bazel_tools//src/conditions:linux_x86_64": [
         "@simplest_ot//:simplest_ot_x86_asm",
@@ -71,12 +72,13 @@ COMMON_COPTS = [
     "-mavx",
     "-mavx2",
     "-mavx512f",
-    "-I/usr/local/include/secureJoin",
     "-I/usr/local/include/securejoin/out/libOTe/thirdparty",
     "-I/usr/local/include/secure-join/out/libOTe/thirdparty",
 ]
 
 COMMON_LINKOPTS = [
+    "-no-pie",
+    "-Wl,--allow-multiple-definition",
     "-fopenmp",
     "-Wl,-u,sender_genS",
     "-Wl,-u,sender_keygen",
@@ -88,6 +90,10 @@ COMMON_LINKOPTS = [
     "-Wl,--start-group",
     "-lsecureJoin",
     "-llibOTe",
+    "-lSimplestOT",
+    "-lKyberOT",
+    "-lbitpolymul",
+    "-lrelic_s",
     "-lcryptoTools",
     "-lmacoro",
     "-lcoproto",

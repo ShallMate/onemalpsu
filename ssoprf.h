@@ -36,7 +36,7 @@
 #include "macoro/sync_wait.h"
 #include "macoro/thread_pool.h"
 #include "macoro/when_all.h"
-#include "secureJoin/secure-join/CorGenerator/CorGenerator.h"
+#include "secure-join/CorGenerator/CorGenerator.h"
 
 namespace examples::onemalpsu {
 
