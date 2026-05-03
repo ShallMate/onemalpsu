@@ -5,6 +5,7 @@ package(default_visibility = ["//visibility:public"])
 COMMON_SRCS = [
     "PSO/pso.h",
     "PSO/pso.cc",
+    "coproto/Socket/AsioSocket.h",
     "GMW/config.h",
     "GMW/Defines.h",
     "GMW/Circuit.h",

@@ -27,7 +27,7 @@ namespace volePSI
 
         if (mMalicious)
         {
-            mVoleSender.mSecurityType = oc::SilentSecType::Malicious;
+            mVoleSender.mMalType = oc::SilentSecType::Malicious;
             ro.Update(ws);
             ro.Final(hBuff);
             MC_AWAIT(chl.send(std::move(hBuff)));
@@ -255,8 +255,6 @@ namespace volePSI
         {
             mVoleSender.configure(
                 mPaxos.size(),
-                mVoleSender.mSecurityType,
-                mVoleSender.mLpnMultType,
                 oc::SilentBaseType::Base);
         }
         return mVoleSender.silentSendInplace(mD, mPaxos.size(), prng, chl);
@@ -306,7 +304,7 @@ namespace volePSI
 
         if (mMalicious)
         {
-            mVoleRecver.mSecurityType = oc::SilentSecType::Malicious;
+            mVoleRecver.mMalType = oc::SilentSecType::Malicious;
             MC_AWAIT(chl.recv(Hws));
         }
 
@@ -507,8 +505,6 @@ namespace volePSI
         {
             mVoleRecver.configure(
                 n,
-                mVoleRecver.mSecurityType,
-                mVoleRecver.mLpnMultType,
                 oc::SilentBaseType::Base);
         }
         return mVoleRecver.silentReceiveInplace(n, prng, chl);
