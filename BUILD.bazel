@@ -51,15 +51,9 @@ COMMON_DEPS = [
     "//yacl/link:context",
     "//yacl/link:factory",
     "//yacl/utils:parallel",
-    "@local_secure_join_usr//:headers",
-] + select({
-    "@bazel_tools//src/conditions:linux_x86_64": [
-        "@simplest_ot//:simplest_ot_x86_asm",
-    ],
-    "//conditions:default": [
-        "@simplest_ot//:simplest_ot_portable",
-    ],
-})
+    "@com_github_osu_crypto_libote//:all_deps",
+    "@local_secure_join_usr//:securejoin_libs",
+]
 
 COMMON_COPTS = [
     "-O3",
@@ -73,8 +67,6 @@ COMMON_COPTS = [
     "-mavx",
     "-mavx2",
     "-mavx512f",
-    "-I/usr/local/include/securejoin/out/libOTe/thirdparty",
-    "-I/usr/local/include/secure-join/out/libOTe/thirdparty",
 ]
 
 COMMON_LINKOPTS = [
@@ -87,51 +79,34 @@ COMMON_LINKOPTS = [
     "-Wl,-u,receiver_procS",
     "-Wl,-u,receiver_rsgen",
     "-Wl,-u,receiver_keygen",
-    "-L/usr/local/lib",
-    "-Wl,--start-group",
-    "-lsecureJoin",
-    "-llibOTe",
-    "-lSimplestOT",
-    "-lKyberOT",
-    "-lbitpolymul",
-    "-lrelic_s",
-    "-lcryptoTools",
-    "-lmacoro",
-    "-lcoproto",
-    "-Wl,--end-group",
     "-lssl",
     "-lcrypto",
-    "-lsodium",
-    "-ldl",
-    "-lboost_system",
-    "-lboost_thread",
-    "-lpthread",
 ]
 
 yacl_cc_binary(
     name = "onemalpsu_sender",
     srcs = COMMON_SRCS,
-    deps = COMMON_DEPS,
+    copts = COMMON_COPTS,
     defines = [
         "LIBDIVIDE_AVX2",
         "ONEMALPSU_ROLE=0",
         "COPROTO_ENABLE_BOOST",
     ],
-    copts = COMMON_COPTS,
     linkopts = COMMON_LINKOPTS,
+    deps = COMMON_DEPS,
 )
 
 yacl_cc_binary(
     name = "onemalpsu_receiver",
     srcs = COMMON_SRCS,
-    deps = COMMON_DEPS,
+    copts = COMMON_COPTS,
     defines = [
         "LIBDIVIDE_AVX2",
         "ONEMALPSU_ROLE=1",
         "COPROTO_ENABLE_BOOST",
     ],
-    copts = COMMON_COPTS,
     linkopts = COMMON_LINKOPTS,
+    deps = COMMON_DEPS,
 )
 
 alias(

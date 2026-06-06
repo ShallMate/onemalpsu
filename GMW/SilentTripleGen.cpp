@@ -50,7 +50,7 @@ RequiredBase SilentTripleGen::requiredBaseOts() {
       mBase.mRecvChoiceBits.append(mRecverOT[i].sampleBaseChoiceBits(mPrng));
     }
     for (u64 i = 0; i < mSenderOT.size(); i++) {
-      mBase.mNumSend += mSenderOT[i].silentBaseOtCount();
+      mBase.mNumSend += mSenderOT[i].baseCount().mBaseOtCount;
     }
   }
   return mBase;
@@ -59,14 +59,20 @@ RequiredBase SilentTripleGen::requiredBaseOts() {
 void SilentTripleGen::setBaseOts(span<block> recvOts,
                                  span<std::array<block, 2>> sendOts) {
   for (u64 i = 0; i < mSenderOT.size(); i++) {
-    const auto base_count = mSenderOT[i].silentBaseOtCount();
-    mSenderOT[i].setSilentBaseOts(sendOts.subspan(0, base_count));
+    const auto base_count = mSenderOT[i].baseCount().mBaseOtCount;
+    mSenderOT[i].setBaseCors(sendOts.subspan(0, base_count),
+                             span<const block>{}, oc::ZeroBlock);
     sendOts = sendOts.subspan(base_count);
   }
 
+  u64 recvChoiceOffset = 0;
   for (u64 i = 0; i < mRecverOT.size(); i++) {
-    const auto base_count = mRecverOT[i].silentBaseOtCount();
-    mRecverOT[i].setSilentBaseOts(recvOts.subspan(0, base_count));
+    const auto base_count = mRecverOT[i].baseCount().mBaseOtCount;
+    mRecverOT[i].setBaseCors(
+        recvOts.subspan(0, base_count),
+        mBase.mRecvChoiceBits.subvec(recvChoiceOffset, base_count),
+        span<const block>{}, oc::BitVector{});
+    recvChoiceOffset += base_count;
     recvOts = recvOts.subspan(base_count);
   }
 
