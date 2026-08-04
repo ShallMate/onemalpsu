@@ -1,7 +1,6 @@
 #include "examples/onemalpsu/GMW/Circuit.h"
 
 #include <array>
-#include <string>
 
 #include "cryptoTools/Circuit/BetaLibrary.h"
 
@@ -18,7 +17,6 @@ BetaCircuit isZeroCircuit(u64 bits) {
 
   cd.addInputBundle(a);
 
-  auto ts = [](int s) { return std::to_string(s); };
   u64 step = 1;
 
   for (u64 i = 0; i < bits; ++i) {
@@ -26,15 +24,7 @@ BetaCircuit isZeroCircuit(u64 bits) {
   }
 
   while (step < bits) {
-    cd.addPrint("\n step " + ts(step) + "\n");
     for (u64 i = 0; i + step < bits; i += step * 2) {
-      cd.addPrint("a[" + ts(i) + "] & a[" + ts(i + step) + "] -> a[" +
-                  ts(i) + "]\n");
-      cd.addPrint(a.mWires[i]);
-      cd.addPrint(" & ");
-      cd.addPrint(a.mWires[i + step]);
-      cd.addPrint(" -> ");
-      cd.addPrint(a.mWires[i]);
       cd.addGate(a.mWires[i], a.mWires[i + step], oc::GateType::And,
                  a.mWires[i]);
     }

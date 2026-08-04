@@ -2,6 +2,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -12,6 +13,7 @@
 
 #include "examples/onemalpsu/PSO/pso.h"
 #include "examples/onemalpsu/protocol.h"
+#include "examples/onemalpsu/silent_code.h"
 #include "yacl/base/byte_container_view.h"
 #include "yacl/base/int128.h"
 #include "yacl/crypto/hash/hash_utils.h"
@@ -299,6 +301,11 @@ std::vector<uint128_t> MakeSenderSet() {
   auto common = CreateRangeItems(gConfig.sender_size, gConfig.intersection);
   std::vector<uint128_t> sender_set = std::move(sender_only);
   sender_set.insert(sender_set.end(), common.begin(), common.end());
+  const char* include_zero = std::getenv("ONEMALPSU_DEMO_INCLUDE_ZERO");
+  if (include_zero != nullptr && std::string(include_zero) != "0" &&
+      gConfig.sender_size > gConfig.intersection && !sender_set.empty()) {
+    sender_set.front() = 0;
+  }
   return sender_set;
 }
 
@@ -411,14 +418,20 @@ void PrintPsuSenderSummary(const examples::onemalpsu::PsuResult& result) {
   const std::string final_ot_label =
       result.variant == examples::onemalpsu::PsuVariant::kClassic ? "ote"
                                                                   : "eqote";
+  const bool is_semi_honest =
+      result.security_profile ==
+      examples::onemalpsu::SecurityProfile::kSemiHonest;
   std::cout
-      << (uses_oprf ? "Malicious PSU sender finished"
-                    : "Semi-honest PSU sender finished")
+      << (is_semi_honest ? "Semi-honest PSU sender finished"
+                         : "Malicious-sender PSU prototype finished")
             << ", total_time_s=" << result.total_time_s
             << ", total_comm_mb=" << BytesToMB(result.total_bytes)
             << ", |X|=" << gConfig.sender_size
             << ", psu_variant="
             << examples::onemalpsu::PsuVariantName(result.variant)
+            << ", security_profile="
+            << examples::onemalpsu::SecurityProfileName(
+                   result.security_profile)
             << ", okvs_backend="
             << examples::onemalpsu::OkvsBackendName(result.okvs_backend)
             << ", party_threads=" << result.party_threads
@@ -451,9 +464,12 @@ void PrintPsuReceiverSummary(const examples::onemalpsu::PsuResult& result) {
   const std::string final_ot_label =
       result.variant == examples::onemalpsu::PsuVariant::kClassic ? "ote"
                                                                   : "eqote";
+  const bool is_semi_honest =
+      result.security_profile ==
+      examples::onemalpsu::SecurityProfile::kSemiHonest;
   std::cout
-      << (uses_oprf ? "Malicious PSU receiver finished"
-                    : "Semi-honest PSU receiver finished")
+      << (is_semi_honest ? "Semi-honest PSU receiver finished"
+                         : "Malicious-sender PSU prototype finished")
             << ", total_time_s=" << result.total_time_s
             << ", total_comm_mb=" << BytesToMB(result.total_bytes)
             << ", |X|=" << gConfig.sender_size
@@ -461,6 +477,9 @@ void PrintPsuReceiverSummary(const examples::onemalpsu::PsuResult& result) {
             << ", |X∪Y|=" << result.union_set.size()
             << ", psu_variant="
             << examples::onemalpsu::PsuVariantName(result.variant)
+            << ", security_profile="
+            << examples::onemalpsu::SecurityProfileName(
+                   result.security_profile)
             << ", okvs_backend="
             << examples::onemalpsu::OkvsBackendName(result.okvs_backend)
             << ", party_threads=" << result.party_threads
@@ -717,6 +736,16 @@ int main(int argc, char** argv) {
     options.okvs_backend = kOkvsBackend;
     options.party_threads = gConfig.party_threads;
     options.ote_backend = gConfig.ote_backend;
+    if (protocol == DemoProtocol::kPsu ||
+        protocol == DemoProtocol::kPsuEqote) {
+      options.security_profile =
+          examples::onemalpsu::SecurityProfile::kMaliciousSenderPrototype;
+      options.peqt_backend =
+          examples::onemalpsu::PeqtBackend::kOneSidedAuthenticatedGmw;
+    } else {
+      options.security_profile =
+          examples::onemalpsu::SecurityProfile::kSemiHonest;
+    }
     options.ssoprf_address = kSsoprfAddress;
     options.oprf_address = kOprfAddress;
     options.ote_address = kOteAddress;
@@ -728,7 +757,12 @@ int main(int argc, char** argv) {
               << ", sender_size=" << gConfig.sender_size
               << ", receiver_size=" << gConfig.receiver_size
               << ", intersection=" << gConfig.intersection
-              << ", party_threads=" << gConfig.party_threads;
+              << ", party_threads=" << gConfig.party_threads
+              << ", security_profile="
+              << examples::onemalpsu::SecurityProfileName(
+                     options.security_profile)
+              << ", silent_code="
+              << examples::onemalpsu::SilentCompressionCodeName();
     if (protocol == DemoProtocol::kPsu || protocol == DemoProtocol::kPsuEqote) {
       std::cout << ", ote_backend="
                 << examples::onemalpsu::OteBackendName(gConfig.ote_backend);

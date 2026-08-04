@@ -17,18 +17,25 @@
 #include "coproto/coproto.h"
 #include "examples/onemalpsu/GMW/Circuit.h"
 #include "examples/onemalpsu/GMW/Gmw.h"
+#include "examples/onemalpsu/GMW/OneSidedActiveGmw.h"
 #include "examples/onemalpsu/coproto_asio_globals.h"
 #include "examples/onemalpsu/debug_logging.h"
 #include "examples/onemalpsu/local_comm_stats.h"
 #include "yacl/base/byte_container_view.h"
 #include "yacl/base/exception.h"
 #include "yacl/base/int128.h"
+#include "yacl/crypto/rand/rand.h"
 #include "yacl/link/context.h"
 #include "yacl/utils/parallel.h"
 
 namespace examples::onemalpsu::peqt {
 
 using Block = uint128_t;
+
+enum class EqualityOutputMode {
+  kOpenToP2,
+  kXorShared,
+};
 
 inline void PeqtDebugLog(const std::string& message) {
   debug::LogKv("peqt", message);
@@ -146,8 +153,11 @@ inline coproto::AsioSocket ConnectPeqtSocket(const std::string& address,
   YACL_THROW("failed to connect peqt socket: {}", address);
 }
 
-inline size_t GmwThreadCount() {
-  static const size_t thread_count = [] {
+inline size_t GmwThreadCount(size_t thread_budget,
+                             size_t parallel_batches) {
+  const size_t max_per_batch =
+      std::max<size_t>(1, thread_budget / parallel_batches);
+  static const size_t requested = [] {
     if (const char* env = std::getenv("ONEMALPSU_PEQT_GMW_THREADS")) {
       char* end = nullptr;
       auto parsed = std::strtoull(env, &end, 10);
@@ -155,9 +165,10 @@ inline size_t GmwThreadCount() {
         return static_cast<size_t>(parsed);
       }
     }
-    return static_cast<size_t>(1);
+    return static_cast<size_t>(0);
   }();
-  return thread_count;
+  return requested == 0 ? max_per_batch
+                        : std::min(requested, max_per_batch);
 }
 
 inline size_t PeqtBatchItemCount() {
@@ -174,8 +185,22 @@ inline size_t PeqtBatchItemCount() {
   return batch_items;
 }
 
-inline size_t PeqtParallelBatchCount() {
-  static const size_t parallel_batches = [] {
+inline size_t ActivePeqtBatchItemCount() {
+  static const size_t batch_items = [] {
+    if (const char* env = std::getenv("ONEMALPSU_ACTIVE_PEQT_BATCH_ITEMS")) {
+      char* end = nullptr;
+      auto parsed = std::strtoull(env, &end, 10);
+      if (end != env && *end == '\0' && parsed > 0) {
+        return static_cast<size_t>(parsed);
+      }
+    }
+    return static_cast<size_t>(1) << 14;
+  }();
+  return batch_items;
+}
+
+inline size_t PeqtParallelBatchCount(size_t thread_budget) {
+  static const size_t requested = [] {
     if (const char* env = std::getenv("ONEMALPSU_PEQT_PARALLEL_BATCHES")) {
       char* end = nullptr;
       auto parsed = std::strtoull(env, &end, 10);
@@ -183,13 +208,11 @@ inline size_t PeqtParallelBatchCount() {
         return static_cast<size_t>(parsed);
       }
     }
-    const auto hc = std::thread::hardware_concurrency();
-    if (hc > 0) {
-      return static_cast<size_t>(hc);
-    }
-    return static_cast<size_t>(4);
+    return static_cast<size_t>(0);
   }();
-  return parallel_batches;
+  return requested == 0 ? std::max<size_t>(1, thread_budget)
+                        : std::min(requested,
+                                   std::max<size_t>(1, thread_budget));
 }
 
 inline size_t GmwTripleBatchSize() {
@@ -232,7 +255,8 @@ inline void FlushLocalSocket(coproto::Socket& sock) {
 
 inline void EqU128BatchGmw(int rank, const uint128_t* my_vec, size_t n,
                            size_t bit_width, const std::string& tag_prefix,
-                           size_t batch_idx, uint8_t* eq_share_out) {
+                           size_t batch_idx, size_t gmw_threads,
+                           uint8_t* eq_share_out) {
   if (n == 0) {
     return;
   }
@@ -245,7 +269,7 @@ inline void EqU128BatchGmw(int rank, const uint128_t* my_vec, size_t n,
     oss << "batch start tag=" << tag_prefix << ", rank=" << rank << ", n=" << n
         << ", bit_width=" << bit_width
         << ", address=" << address
-        << ", gmw_threads=" << GmwThreadCount()
+        << ", gmw_threads=" << gmw_threads
         << ", triple_batch=" << GmwTripleBatchSize();
     PeqtDebugLog(oss.str());
   }
@@ -255,13 +279,16 @@ inline void EqU128BatchGmw(int rank, const uint128_t* my_vec, size_t n,
   auto cir = volePSI::isZeroCircuit(bit_width);
 
   volePSI::Gmw gmw;
-  gmw.init(n, cir, GmwThreadCount(), rank,
-           rank == 0 ? oc::ZeroBlock : oc::OneBlock);
+  const uint128_t seed = yacl::crypto::FastRandU128();
+  gmw.init(n, cir, gmw_threads, rank,
+           oc::block(static_cast<uint64_t>(seed),
+                     static_cast<uint64_t>(seed >> 64)),
+           oc::SilentSecType::SemiHonest);
   gmw.setInput(0, input);
 
   PeqtDebugLog("batch generateTriple start tag=" + tag_prefix);
   coproto::sync_wait(
-      gmw.generateTriple(GmwTripleBatchSize(), GmwThreadCount(), sock));
+      gmw.generateTriple(GmwTripleBatchSize(), gmw_threads, sock));
   PeqtDebugLog("batch generateTriple done tag=" + tag_prefix);
   FlushLocalSocket(sock);
 
@@ -288,7 +315,7 @@ inline void EqU128BatchGmw(int rank, const uint128_t* my_vec, size_t n,
 inline std::vector<uint8_t> EqU128Vec2PCPreRot(
     const std::shared_ptr<yacl::link::Context>& ctx, int rank,
     const std::vector<uint128_t>& my_vec, size_t bit_width,
-    const std::string& tag_prefix) {
+    const std::string& tag_prefix, size_t thread_budget) {
   const uint64_t my_n = static_cast<uint64_t>(my_vec.size());
   const int peer = 1 - rank;
   {
@@ -320,13 +347,16 @@ inline std::vector<uint8_t> EqU128Vec2PCPreRot(
   const size_t batch_items = std::max<size_t>(1, PeqtBatchItemCount());
   const size_t batch_count = (n + batch_items - 1) / batch_items;
   const size_t parallel_batches =
-      std::min(batch_count, std::max<size_t>(1, PeqtParallelBatchCount()));
+      std::min(batch_count, PeqtParallelBatchCount(thread_budget));
+  const size_t gmw_threads =
+      GmwThreadCount(std::max<size_t>(1, thread_budget), parallel_batches);
 
   {
     std::ostringstream oss;
     oss << "party batches tag=" << tag_prefix << ", batch_items="
         << batch_items << ", batch_count=" << batch_count
-        << ", parallel_batches=" << parallel_batches;
+        << ", parallel_batches=" << parallel_batches
+        << ", gmw_threads=" << gmw_threads;
     PeqtDebugLog(oss.str());
   }
 
@@ -354,7 +384,8 @@ inline std::vector<uint8_t> EqU128Vec2PCPreRot(
                                              bit_width,
                                              tag_prefix + "_GMW_B" +
                                                  std::to_string(batch_idx),
-                                             batch_idx, eq_share.data() + offset);
+                                             batch_idx, gmw_threads,
+                                             eq_share.data() + offset);
                                        });
     }
 
@@ -373,11 +404,94 @@ inline std::vector<uint8_t> EqU128Vec2PCPreRot(
   return eq_share;
 }
 
-inline std::vector<uint8_t> Party(const std::shared_ptr<yacl::link::Context>& ctx,
-                                  const std::vector<uint128_t>& a_vec,
-                                  size_t bit_width) {
+inline std::vector<uint8_t> RunSemiHonestGmw(
+    const std::shared_ptr<yacl::link::Context>& ctx,
+    const std::vector<uint128_t>& a_vec, size_t bit_width,
+    size_t thread_budget) {
   return EqU128Vec2PCPreRot(ctx, ctx->Rank(), a_vec, bit_width,
-                            "ONEMALPSU_PEQT");
+                            "ONEMALPSU_PEQT", thread_budget);
+}
+
+inline void EqU128BatchOneSidedActive(
+    int rank, const uint128_t* my_vec, size_t n, size_t bit_width,
+    const std::string& tag_prefix, size_t batch_idx, size_t gmw_threads,
+    EqualityOutputMode output_mode, uint8_t* output) {
+  if (n == 0) {
+    return;
+  }
+  const std::string address = MakePeqtBatchAddress(batch_idx);
+  auto socket = ConnectPeqtSocket(address, rank == 1);
+  std::vector<uint128_t> input(my_vec, my_vec + n);
+  const auto active_mode =
+      output_mode == EqualityOutputMode::kOpenToP2
+          ? active_gmw::EqualityOutputMode::kOpenToP2
+          : active_gmw::EqualityOutputMode::kXorShared;
+  auto result = active_gmw::RunEquality(
+      rank, input, bit_width, gmw_threads, active_mode, socket,
+      tag_prefix + "_B" + std::to_string(batch_idx));
+  if (!result.bits.empty()) {
+    YACL_ENFORCE(result.bits.size() == n,
+                 "active PEQT output size mismatch");
+    std::copy(result.bits.begin(), result.bits.end(), output);
+  } else {
+    std::fill(output, output + n, 0);
+  }
+  FlushLocalSocket(socket);
+  local_comm_stats::Record(rank, socket);
+}
+
+inline std::vector<uint8_t> RunOneSidedAuthenticatedGmw(
+    const std::shared_ptr<yacl::link::Context>& ctx,
+    const std::vector<uint128_t>& local_input, size_t bit_width,
+    size_t thread_budget, EqualityOutputMode output_mode) {
+  const int rank = ctx->Rank();
+  const uint64_t my_n = static_cast<uint64_t>(local_input.size());
+  const int peer = 1 - rank;
+  if (rank == 0) {
+    SendU64(ctx, peer, "ONEMALPSU_ACTIVE_PEQT_n01", my_n);
+    YACL_ENFORCE(
+        RecvU64(ctx, peer, "ONEMALPSU_ACTIVE_PEQT_n10") == my_n,
+        "active PEQT size mismatch");
+  } else {
+    SendU64(ctx, peer, "ONEMALPSU_ACTIVE_PEQT_n10", my_n);
+    YACL_ENFORCE(
+        RecvU64(ctx, peer, "ONEMALPSU_ACTIVE_PEQT_n01") == my_n,
+        "active PEQT size mismatch");
+  }
+  if (local_input.empty()) {
+    return {};
+  }
+
+  const size_t batch_items = ActivePeqtBatchItemCount();
+  const size_t batch_count =
+      (local_input.size() + batch_items - 1) / batch_items;
+  const size_t parallel_batches =
+      std::min(batch_count, PeqtParallelBatchCount(thread_budget));
+  const size_t gmw_threads =
+      GmwThreadCount(std::max<size_t>(1, thread_budget), parallel_batches);
+  std::vector<uint8_t> output(local_input.size(), 0);
+  std::vector<std::future<void>> inflight(batch_count);
+  size_t launched = 0;
+  size_t completed = 0;
+  while (completed < batch_count) {
+    while (launched < batch_count &&
+           launched - completed < parallel_batches) {
+      const size_t batch_idx = launched++;
+      const size_t offset = batch_idx * batch_items;
+      const size_t batch_n =
+          std::min(batch_items, local_input.size() - offset);
+      inflight[batch_idx] = std::async(
+          std::launch::async,
+          [&, batch_idx, offset, batch_n]() {
+            EqU128BatchOneSidedActive(
+                rank, local_input.data() + offset, batch_n, bit_width,
+                "ONEMALPSU_ACTIVE_PEQT", batch_idx, gmw_threads, output_mode,
+                output.data() + offset);
+          });
+    }
+    inflight[completed++].get();
+  }
+  return output;
 }
 
 }  

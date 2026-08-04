@@ -60,6 +60,7 @@ class Gmw : public oc::TimerAdapter {
   u64 mRoundIdx = 0;
   u64 mNumRounds = 0;
   u64 mNumThreads = 1;
+  oc::SilentSecType mSilentSecType = oc::SilentSecType::Malicious;
   BetaCircuit mCir;
   span<oc::BetaGate> mGates;
 
@@ -70,7 +71,9 @@ class Gmw : public oc::TimerAdapter {
   u64 mDebugPrintIdx = static_cast<u64>(-1);
   BetaCircuit::PrintIter mPrint;
 
-  void init(u64 n, BetaCircuit& cir, u64 numThreads, u64 pIdx, block seed);
+  void init(u64 n, BetaCircuit& cir, u64 numThreads, u64 pIdx, block seed,
+            oc::SilentSecType silentSecType =
+                oc::SilentSecType::Malicious);
 
   void setTriples(span<block> a, span<block> b, span<block> c, span<block> d) {
     mA = a;

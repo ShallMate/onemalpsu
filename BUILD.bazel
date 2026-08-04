@@ -3,6 +3,14 @@ load("//bazel:yacl.bzl", "yacl_cc_binary")
 package(default_visibility = ["//visibility:public"])
 
 COMMON_SRCS = [
+    "aprr24_stages.h",
+    "checked_aprr24/f82t.h",
+    "checked_aprr24/f82t.cc",
+    "checked_aprr24/f82t_context.h",
+    "checked_aprr24/active_vole.h",
+    "checked_aprr24/active_vole.cc",
+    "checked_aprr24/packed_fcom.h",
+    "checked_aprr24/packed_fcom.cc",
     "PSO/pso.h",
     "PSO/pso.cc",
     "coproto/Socket/AsioSocket.h",
@@ -12,6 +20,8 @@ COMMON_SRCS = [
     "GMW/Circuit.cpp",
     "GMW/Gmw.h",
     "GMW/Gmw.cpp",
+    "GMW/OneSidedActiveGmw.h",
+    "GMW/OneSidedActiveGmw.cpp",
     "GMW/SilentTripleGen.h",
     "GMW/SilentTripleGen.cpp",
     "main.cc",
@@ -24,7 +34,9 @@ COMMON_SRCS = [
     "peqt.h",
     "protocol.h",
     "securejoin_oc_compat.h",
+    "silent_code.h",
     "ssoprf.h",
+    "tuple_rote.h",
     "volePSI/Defines.h",
     "volePSI/Paxos.h",
     "volePSI/PaxosImpl.h",

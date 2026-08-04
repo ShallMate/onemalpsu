@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "examples/onemalpsu/coproto_asio_globals.h"
+#include "examples/onemalpsu/aprr24_stages.h"
 #include "examples/onemalpsu/securejoin_oc_compat.h"
 #include "yacl/base/exception.h"
 #include "yacl/base/int128.h"
@@ -37,6 +38,7 @@
 #include "macoro/thread_pool.h"
 #include "macoro/when_all.h"
 #include "secure-join/CorGenerator/CorGenerator.h"
+#include "yacl/crypto/rand/rand.h"
 
 namespace examples::onemalpsu {
 
@@ -93,11 +95,11 @@ inline uint128_t BlockToU128(const block& b) {
   return v;
 }
 
-inline AltModPrf::KeyType ExpandKey512FromSeed(uint128_t seed) {
-  PRNG prng(U128ToBlock(seed));
+inline AltModPrf::KeyType SampleAltModPrfKey() {
+  PRNG prng(U128ToBlock(yacl::crypto::FastRandU128()));
   AltModPrf::KeyType key{};
-  for (u64 i = 0; i < key.size(); ++i) {
-    key[i] = prng.get<block>();
+  for (auto& block_value : key) {
+    block_value = prng.get<block>();
   }
   return key;
 }
@@ -118,11 +120,6 @@ inline std::vector<uint128_t> EvalAltModPrf(const AltModPrf::KeyType& key,
     std::memcpy(ret.data(), outputs.data(), outputs.size() * sizeof(block));
   }
   return ret;
-}
-
-inline uint128_t EvalAltModPrf(uint128_t seed, uint128_t x) {
-  AltModPrf prf(ExpandKey512FromSeed(seed));
-  return BlockToU128(prf.eval(U128ToBlock(x)));
 }
 
 struct SsoprfResult {
@@ -229,7 +226,7 @@ inline size_t RunSsoprfReceiverRoleSingleInto(
   pool.create_threads(static_cast<std::size_t>(nt));
   sock.setExecutor(pool);
 
-  PRNG prng_x(OneBlock);
+  PRNG prng_x(U128ToBlock(yacl::crypto::FastRandU128()));
   std::vector<block> inputs(n);
   std::memcpy(inputs.data(), xs, input_size * sizeof(uint128_t));
   std::vector<block> share_x(n);
@@ -251,9 +248,9 @@ inline size_t RunSsoprfReceiverRoleSingleInto(
                   secJoin::AltModPrfInputMode::ReceiverOnly, {}, sk);
 
     SsoprfDebugLog("receiver single evaluate start address=" + address);
-    co_await macoro::when_all_ready(ole1.start(),
-                                    receiver.evaluate(inputs, share_x, sock,
-                                                      prng_x));
+    co_await macoro::when_all_ready(
+        ole1.start(), aprr24::EvaluateReceiverOnlyInputStages(
+                          receiver, inputs, share_x, sock));
     SsoprfDebugLog("receiver single evaluate done address=" + address);
     co_return;
   };
@@ -292,7 +289,7 @@ inline SsoprfResult RunSsoprfReceiverRoleSingle(
 }
 
 inline size_t RunSsoprfSenderRoleSingleInto(size_t input_size,
-                                            uint128_t key_seed,
+                                            const AltModPrf::KeyType& key,
                                             uint128_t* out_share,
                                             const std::string& address,
                                             size_t num_threads = 1,
@@ -319,9 +316,8 @@ inline size_t RunSsoprfSenderRoleSingleInto(size_t input_size,
   pool.create_threads(static_cast<std::size_t>(nt));
   sock.setExecutor(pool);
 
-  PRNG prng_k(ZeroBlock);
+  PRNG prng_k(U128ToBlock(yacl::crypto::FastRandU128()));
   AltModPrf prf;
-  auto key = ExpandKey512FromSeed(key_seed);
   prf.setKey(key);
   std::vector<block> share_k(n);
 
@@ -346,9 +342,9 @@ inline size_t RunSsoprfSenderRoleSingleInto(size_t input_size,
                 secJoin::AltModPrfInputMode::ReceiverOnly, prf.getKey(), rk);
 
     SsoprfDebugLog("sender single evaluate start address=" + address);
-    co_await macoro::when_all_ready(ole0.start(),
-                                    sender.evaluate({}, share_k, sock,
-                                                    prng_k));
+    co_await macoro::when_all_ready(
+        ole0.start(),
+        aprr24::EvaluateSenderOnlyKeyStages(sender, share_k, sock));
     SsoprfDebugLog("sender single evaluate done address=" + address);
     co_return;
   };
@@ -374,7 +370,7 @@ inline size_t RunSsoprfSenderRoleSingleInto(size_t input_size,
 }
 
 inline SsoprfResult RunSsoprfSenderRoleSingle(size_t input_size,
-                                              uint128_t key_seed,
+                                              const AltModPrf::KeyType& key,
                                               const std::string& address,
                                               size_t num_threads = 1,
                                               bool server = true) {
@@ -384,7 +380,7 @@ inline SsoprfResult RunSsoprfSenderRoleSingle(size_t input_size,
     return result;
   }
   result.bytes = RunSsoprfSenderRoleSingleInto(
-      input_size, key_seed, result.share.data(), address, num_threads, server);
+      input_size, key, result.share.data(), address, num_threads, server);
   return result;
 }
 
@@ -392,138 +388,31 @@ inline SsoprfResult RunSsoprfReceiverRole(const std::vector<uint128_t>& xs,
                                           const std::string& address,
                                           size_t num_threads = 1,
                                           bool server = false) {
-  const size_t shard_count =
-      std::min(xs.size(), std::max<size_t>(1, num_threads));
   {
     std::ostringstream oss;
     oss << "receiver start address=" << address << ", n=" << xs.size()
-        << ", shard_count=" << shard_count << ", num_threads=" << num_threads
+        << ", shard_count=1, num_threads=" << num_threads
         << ", server=" << server;
     SsoprfDebugLog(oss.str());
   }
-  if (xs.empty() || shard_count <= 1) {
-    return RunSsoprfReceiverRoleSingle(xs, address, 1, server);
-  }
-
-  SsoprfResult result;
-  result.share.assign(xs.size(), 0);
-  std::vector<std::future<size_t>> jobs;
-  jobs.reserve(shard_count);
-  std::vector<size_t> offsets(shard_count + 1, 0);
-  for (size_t shard = 0; shard < shard_count; ++shard) {
-    offsets[shard] = shard * xs.size() / shard_count;
-  }
-  offsets[shard_count] = xs.size();
-
-  for (size_t shard = 0; shard < shard_count; ++shard) {
-    const size_t begin = offsets[shard];
-    const size_t end = offsets[shard + 1];
-    const size_t chunk_size = end - begin;
-    const auto* chunk_ptr = xs.data() + begin;
-    auto* share_ptr = result.share.data() + begin;
-    const std::string shard_address = MakeSsoprfShardAddress(address, shard);
-    {
-      std::ostringstream oss;
-      oss << "receiver shard launch shard=" << shard << ", begin=" << begin
-          << ", end=" << end << ", address=" << shard_address;
-      SsoprfDebugLog(oss.str());
-    }
-    jobs.emplace_back(std::async(
-        std::launch::async,
-        [chunk_ptr, chunk_size, share_ptr, shard_address, server]() {
-          return RunSsoprfReceiverRoleSingleInto(chunk_ptr, chunk_size, share_ptr,
-                                                 shard_address, 1, server);
-        }));
-  }
-
-  for (size_t shard = 0; shard < jobs.size(); ++shard) {
-    auto& job = jobs[shard];
-    const size_t partial_bytes = job.get();
-    const size_t chunk_size = offsets[shard + 1] - offsets[shard];
-    {
-      std::ostringstream oss;
-      oss << "receiver shard done shard=" << shard
-          << ", chunk_size=" << chunk_size
-          << ", bytes=" << partial_bytes;
-      SsoprfDebugLog(oss.str());
-    }
-    result.bytes += partial_bytes;
-  }
-  {
-    std::ostringstream oss;
-    oss << "receiver done address=" << address << ", total_bytes="
-        << result.bytes;
-    SsoprfDebugLog(oss.str());
-  }
-  return result;
+  return RunSsoprfReceiverRoleSingle(xs, address,
+                                     std::max<size_t>(1, num_threads), server);
 }
 
-inline SsoprfResult RunSsoprfSenderRole(size_t input_size, uint128_t key_seed,
+inline SsoprfResult RunSsoprfSenderRole(size_t input_size,
+                                        const AltModPrf::KeyType& key,
                                         const std::string& address,
                                         size_t num_threads = 1,
                                         bool server = true) {
-  const size_t shard_count =
-      std::min(input_size, std::max<size_t>(1, num_threads));
   {
     std::ostringstream oss;
     oss << "sender start address=" << address << ", n=" << input_size
-        << ", shard_count=" << shard_count << ", num_threads=" << num_threads
+        << ", shard_count=1, num_threads=" << num_threads
         << ", server=" << server;
     SsoprfDebugLog(oss.str());
   }
-  if (input_size == 0 || shard_count <= 1) {
-    return RunSsoprfSenderRoleSingle(input_size, key_seed, address, 1, server);
-  }
-
-  SsoprfResult result;
-  result.share.assign(input_size, 0);
-  std::vector<std::future<size_t>> jobs;
-  jobs.reserve(shard_count);
-  std::vector<size_t> offsets(shard_count + 1, 0);
-  for (size_t shard = 0; shard < shard_count; ++shard) {
-    offsets[shard] = shard * input_size / shard_count;
-  }
-  offsets[shard_count] = input_size;
-
-  for (size_t shard = 0; shard < shard_count; ++shard) {
-    const size_t begin = offsets[shard];
-    const size_t end = offsets[shard + 1];
-    const size_t chunk_size = end - begin;
-    auto* share_ptr = result.share.data() + begin;
-    const std::string shard_address = MakeSsoprfShardAddress(address, shard);
-    {
-      std::ostringstream oss;
-      oss << "sender shard launch shard=" << shard << ", begin=" << begin
-          << ", end=" << end << ", address=" << shard_address;
-      SsoprfDebugLog(oss.str());
-    }
-    jobs.emplace_back(std::async(
-        std::launch::async,
-        [chunk_size, key_seed, share_ptr, shard_address, server]() {
-          return RunSsoprfSenderRoleSingleInto(chunk_size, key_seed, share_ptr,
-                                               shard_address, 1, server);
-        }));
-  }
-
-  for (size_t shard = 0; shard < jobs.size(); ++shard) {
-    auto& job = jobs[shard];
-    const size_t partial_bytes = job.get();
-    const size_t chunk_size = offsets[shard + 1] - offsets[shard];
-    {
-      std::ostringstream oss;
-      oss << "sender shard done shard=" << shard
-          << ", chunk_size=" << chunk_size
-          << ", bytes=" << partial_bytes;
-      SsoprfDebugLog(oss.str());
-    }
-    result.bytes += partial_bytes;
-  }
-  {
-    std::ostringstream oss;
-    oss << "sender done address=" << address << ", total_bytes=" << result.bytes;
-    SsoprfDebugLog(oss.str());
-  }
-  return result;
+  return RunSsoprfSenderRoleSingle(input_size, key, address,
+                                   std::max<size_t>(1, num_threads), server);
 }
 
 }  

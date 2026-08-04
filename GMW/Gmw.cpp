@@ -32,10 +32,12 @@ void ParallelForBlocks(u64 num_threads, u64 n, Fn&& fn) {
 
 }  
 
-void Gmw::init(u64 n, BetaCircuit& cir, u64 numThreads, u64 pIdx, block seed) {
+void Gmw::init(u64 n, BetaCircuit& cir, u64 numThreads, u64 pIdx, block seed,
+               oc::SilentSecType silentSecType) {
   mIdx = pIdx;
   mN = n;
   mNumThreads = std::max<u64>(1, numThreads);
+  mSilentSecType = silentSecType;
 
   mRoundIdx = 0;
   mCir = cir;
@@ -75,7 +77,7 @@ Proto Gmw::generateTriple(u64 batchSize, u64 numThreads,
   }
 
   tg.init(mNumOts, batchSize, numThreads, mIdx ? Mode::Receiver : Mode::Sender,
-          mPrng.get());
+          mPrng.get(), mSilentSecType);
   if (tg.hasBaseOts() == false) {
     co_await(tg.generateBaseOts(mIdx, mPrng, chl));
   }

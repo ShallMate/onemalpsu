@@ -1,82 +1,59 @@
 #include "examples/onemalpsu/GMW/SilentTripleGen.h"
 
-#include "cryptoTools/Network/IOService.h"
-#include "cryptoTools/Network/Session.h"
-#include "libOTe/Base/BaseOT.h"
-#include "libOTe/TwoChooseOne/Iknp/IknpOtExtReceiver.h"
-#include "libOTe/TwoChooseOne/Iknp/IknpOtExtSender.h"
-#include "libOTe/TwoChooseOne/Kos/KosOtExtReceiver.h"
-#include "libOTe/TwoChooseOne/Kos/KosOtExtSender.h"
+#include <sstream>
+
+#include "examples/onemalpsu/debug_logging.h"
+#include "examples/onemalpsu/silent_code.h"
 
 namespace volePSI {
 
 void SilentTripleGen::init(u64 n, u64 batchSize, u64 numThreads, Mode mode,
-                           block seed) {
+                           block seed, oc::SilentSecType securityType) {
   mBatchSize = batchSize;
 
-  u64 numBatchs = (n + mBatchSize - 1) / mBatchSize;
-  mNumPer = oc::roundUpTo((n + numBatchs - 1) / numBatchs, 128);
+  mNumBatches = (n + mBatchSize - 1) / mBatchSize;
+  mNumPer = oc::roundUpTo((n + mNumBatches - 1) / mNumBatches, 128);
 
-  mN = numBatchs * mNumPer;
+  mN = mNumBatches * mNumPer;
   mMode = mode;
   mPrng.SetSeed(seed);
 
+  const u64 instance_count =
+      mNoiseDistribution == oc::SdNoiseDistribution::Stationary
+          ? 1
+          : mNumBatches;
   if (mode & Mode::Sender) {
-    mBackingSenderOT.reset(new oc::SilentOtExtSender[numBatchs]);
-    mSenderOT = span<oc::SilentOtExtSender>(mBackingSenderOT.get(), numBatchs);
+    mBackingSenderOT.reset(new oc::SilentOtExtSender[instance_count]);
+    mSenderOT =
+        span<oc::SilentOtExtSender>(mBackingSenderOT.get(), instance_count);
   }
 
   if (mode & Mode::Receiver) {
-    mBackingRecverOT.reset(new oc::SilentOtExtReceiver[numBatchs]);
+    mBackingRecverOT.reset(new oc::SilentOtExtReceiver[instance_count]);
     mRecverOT =
-        span<oc::SilentOtExtReceiver>(mBackingRecverOT.get(), numBatchs);
+        span<oc::SilentOtExtReceiver>(mBackingRecverOT.get(), instance_count);
   }
 
   for (u64 i = 0; i < mSenderOT.size(); i++) {
-    mSenderOT[i].configure(mNumPer, 2, numThreads,
-                           oc::SilentSecType::Malicious);
+    mSenderOT[i].configure(
+        mNumPer, 2, numThreads, securityType, mNoiseDistribution,
+        examples::onemalpsu::SilentCompressionCode());
   }
   for (u64 i = 0; i < mRecverOT.size(); i++) {
-    mRecverOT[i].configure(mNumPer, 2, numThreads,
-                           oc::SilentSecType::Malicious);
-  }
-}
-
-RequiredBase SilentTripleGen::requiredBaseOts() {
-  mBase.mNumSend = 0;
-  mBase.mRecvChoiceBits = {};
-  if (hasBaseOts() == false) {
-    for (u64 i = 0; i < mRecverOT.size(); i++) {
-      mBase.mRecvChoiceBits.append(mRecverOT[i].sampleBaseChoiceBits(mPrng));
-    }
-    for (u64 i = 0; i < mSenderOT.size(); i++) {
-      mBase.mNumSend += mSenderOT[i].baseCount().mBaseOtCount;
-    }
-  }
-  return mBase;
-}
-
-void SilentTripleGen::setBaseOts(span<block> recvOts,
-                                 span<std::array<block, 2>> sendOts) {
-  for (u64 i = 0; i < mSenderOT.size(); i++) {
-    const auto base_count = mSenderOT[i].baseCount().mBaseOtCount;
-    mSenderOT[i].setBaseCors(sendOts.subspan(0, base_count),
-                             span<const block>{}, oc::ZeroBlock);
-    sendOts = sendOts.subspan(base_count);
+    mRecverOT[i].configure(
+        mNumPer, 2, numThreads, securityType, mNoiseDistribution,
+        examples::onemalpsu::SilentCompressionCode());
   }
 
-  u64 recvChoiceOffset = 0;
-  for (u64 i = 0; i < mRecverOT.size(); i++) {
-    const auto base_count = mRecverOT[i].baseCount().mBaseOtCount;
-    mRecverOT[i].setBaseCors(
-        recvOts.subspan(0, base_count),
-        mBase.mRecvChoiceBits.subvec(recvChoiceOffset, base_count),
-        span<const block>{}, oc::BitVector{});
-    recvChoiceOffset += base_count;
-    recvOts = recvOts.subspan(base_count);
-  }
-
-  mHasBase = true;
+  std::ostringstream oss;
+  oss << "init mode=" << static_cast<u64>(mode) << ", requested_n=" << n
+      << ", batch_size=" << batchSize << ", num_batches=" << mNumBatches
+      << ", num_per=" << mNumPer << ", expanded_n=" << mN
+      << ", sender_ot_count=" << mSenderOT.size()
+      << ", receiver_ot_count=" << mRecverOT.size()
+      << ", compression_code="
+      << examples::onemalpsu::SilentCompressionCodeName();
+  examples::onemalpsu::debug::LogKv("silent_triple", oss.str());
 }
 
 #ifndef ENABLE_SSE
@@ -143,8 +120,9 @@ Proto SilentTripleGen::expand(coproto::Socket& chl) {
 
     assert(mNumPer % 16 == 0);
     sendMsg.resize(mNumPer);
-    for (j = 0; j < mSenderOT.size(); ++j) {
-      co_await(mSenderOT[j].silentSend(sendMsg, mPrng, chl));
+    for (j = 0; j < mNumBatches; ++j) {
+      const u64 instance_idx = mSenderOT.size() == 1 ? 0 : j;
+      co_await(mSenderOT[instance_idx].silentSend(sendMsg, mPrng, chl));
 
       for (u64 i = 0; i < sendMsg.size(); i += 16) {
         block a00 = _mm_shuffle_epi8(sendMsg[i + 0][0], shuffle[0]);
@@ -241,9 +219,10 @@ Proto SilentTripleGen::expand(coproto::Socket& chl) {
     aIter = oc::BitIterator((u8*)mAdd.data(), 0);
     aIter16 = (u16*)mAdd.data();
 
-    for (j = 0; j < mRecverOT.size(); ++j) {
-      co_await(mRecverOT[j].silentReceive(recvOtChoiceBits, recvMsg, mPrng,
-                                          chl));
+    for (j = 0; j < mNumBatches; ++j) {
+      const u64 instance_idx = mRecverOT.size() == 1 ? 0 : j;
+      co_await(mRecverOT[instance_idx].silentReceive(
+          recvOtChoiceBits, recvMsg, mPrng, chl));
 
       mCBitVec.append(recvOtChoiceBits);
 
@@ -295,139 +274,6 @@ Proto SilentTripleGen::expand(coproto::Socket& chl) {
 
   mHasBase = false;
   setTimePoint("SilentTripleGen::expand end");
-}
-
-Proto generateBase(RequiredBase b, u64 partyIdx, oc::PRNG& prng,
-                   coproto::Socket& chl, span<block> recvMsgP,
-                   span<std::array<block, 2>> sendMsgP, oc::Timer* timer) {
-  if (b.mNumSend != sendMsgP.size() ||
-      b.mRecvChoiceBits.size() != recvMsgP.size()) {
-    throw RTE_LOC;
-  }
-
-  if (partyIdx) {
-    auto base = oc::DefaultBaseOT{};
-    auto msg = std::vector<std::array<block, 2>>(128);
-
-    co_await(base.send(msg, prng, chl));
-    if (timer) {
-      timer->setTimePoint("generateBase base");
-    }
-
-    co_await(extend(b, msg, prng, chl, recvMsgP, sendMsgP));
-
-    if (timer) {
-      timer->setTimePoint("generateBase ext");
-    }
-  } else {
-    auto base = oc::DefaultBaseOT{};
-    auto msg = std::vector<block>(128);
-    auto bv = oc::BitVector(128);
-
-    bv.randomize(prng);
-
-    co_await(base.receive(bv, msg, prng, chl));
-    if (timer) {
-      timer->setTimePoint("generateBase base");
-    }
-
-    co_await(extend(b, bv, msg, prng, chl, recvMsgP, sendMsgP));
-
-    if (timer) {
-      timer->setTimePoint("generateBase ext");
-    }
-  }
-}
-
-Proto extend(RequiredBase b, span<std::array<block, 2>> baseMsg,
-             oc::PRNG& prng, coproto::Socket& chl, span<block> recvMsgP,
-             span<std::array<block, 2>> sendMsgP) {
-  auto recvMsg = std::vector<block>{};
-  auto sendMsg = std::vector<std::array<block, 2>>{};
-  auto sendBaseChoice = oc::BitVector{};
-  auto sendBaseMsg = std::vector<block>{};
-  auto recvOT = oc::KosOtExtReceiver{};
-  auto sendOT = oc::KosOtExtSender{};
-
-  if (recvMsgP.size() != b.mRecvChoiceBits.size() ||
-      sendMsgP.size() != b.mNumSend) {
-    throw RTE_LOC;
-  }
-
-  if (b.mNumSend) {
-    sendBaseChoice.resize(128);
-    sendBaseMsg.resize(128);
-    sendBaseChoice.randomize(prng);
-    b.mRecvChoiceBits.append(sendBaseChoice);
-  }
-
-  recvMsg.resize(b.mRecvChoiceBits.size());
-  sendMsg.resize(b.mNumSend);
-
-  if (recvMsg.size()) {
-    recvOT.setBaseOts(baseMsg);
-    co_await(recvOT.receive(b.mRecvChoiceBits, recvMsg, prng, chl));
-
-    if (sendBaseChoice.size()) {
-      std::copy(recvMsg.end() - 128, recvMsg.end(), sendBaseMsg.begin());
-      b.mRecvChoiceBits.resize(b.mRecvChoiceBits.size() - 128);
-      recvMsg.resize(recvMsg.size() - 128);
-    }
-  }
-
-  if (b.mNumSend) {
-    if (sendBaseMsg.size()) {
-      sendOT.setBaseOts(sendBaseMsg, sendBaseChoice);
-    } else {
-      co_await(sendOT.genBaseOts(prng, chl));
-    }
-
-    co_await(sendOT.send(sendMsg, prng, chl));
-  }
-
-  std::copy(recvMsg.begin(), recvMsg.end(), recvMsgP.begin());
-  std::copy(sendMsg.begin(), sendMsg.end(), sendMsgP.begin());
-}
-
-Proto extend(RequiredBase b, oc::BitVector baseChoice, span<block> baseMsg,
-             oc::PRNG& prng, coproto::Socket& chl, span<block> recvMsgP,
-             span<std::array<block, 2>> sendMsgP) {
-  auto recvMsg = std::vector<block>{};
-  auto sendMsg = std::vector<std::array<block, 2>>{};
-  auto recvBaseMsg = std::vector<std::array<block, 2>>{};
-  auto recvOT = oc::KosOtExtReceiver{};
-  auto sendOT = oc::KosOtExtSender{};
-
-  if (recvMsgP.size() != b.mRecvChoiceBits.size() ||
-      sendMsgP.size() != b.mNumSend) {
-    throw RTE_LOC;
-  }
-
-  if (b.mRecvChoiceBits.size()) {
-    recvBaseMsg.resize(128);
-  }
-
-  recvMsg.resize(b.mRecvChoiceBits.size());
-  sendMsg.resize(b.mNumSend + recvBaseMsg.size());
-
-  if (sendMsg.size()) {
-    sendOT.setBaseOts(baseMsg, baseChoice);
-    co_await(sendOT.send(sendMsg, prng, chl));
-
-    if (recvBaseMsg.size()) {
-      std::copy(sendMsg.end() - 128, sendMsg.end(), recvBaseMsg.begin());
-      sendMsg.resize(sendMsg.size() - 128);
-    }
-  }
-
-  if (b.mRecvChoiceBits.size()) {
-    recvOT.setBaseOts(recvBaseMsg);
-
-    co_await(recvOT.receive(b.mRecvChoiceBits, recvMsg, prng, chl));
-  }
-
-  std::copy(recvMsg.begin(), recvMsg.end(), recvMsgP.begin());
-  std::copy(sendMsg.begin(), sendMsg.end(), sendMsgP.begin());
 }
 
 }  

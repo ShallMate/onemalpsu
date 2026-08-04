@@ -22,6 +22,8 @@
 #include "examples/onemalpsu/coproto_asio_globals.h"
 #include "examples/onemalpsu/debug_logging.h"
 #include "examples/onemalpsu/protocol.h"
+#include "examples/onemalpsu/silent_code.h"
+#include "examples/onemalpsu/tuple_rote.h"
 #include "libOTe/TwoChooseOne/Silent/SilentOtExtReceiver.h"
 #include "libOTe/TwoChooseOne/Silent/SilentOtExtSender.h"
 #include "yacl/base/byte_container_view.h"
@@ -249,21 +251,12 @@ class ChosenOtKosSender {
     base_ot_ = yacl::crypto::BaseOtRecv(base_ot_ctx, base_choice, 128);
   }
 
-  void SendOn(const std::shared_ptr<yacl::link::Context>& io_ctx,
-              absl::Span<const std::array<uint128_t, 2>> msgs,
-              std::string_view tag) const {
-    std::vector<std::array<uint128_t, 2>> pads(msgs.size());
+  std::vector<std::array<uint128_t, 2>> GeneratePads(
+      const std::shared_ptr<yacl::link::Context>& io_ctx,
+      size_t count) const {
+    std::vector<std::array<uint128_t, 2>> pads(count);
     yacl::crypto::KosOtExtSend(io_ctx, base_ot_, absl::MakeSpan(pads), false);
-
-    std::vector<uint128_t> cipher(msgs.size() * 2);
-    for (size_t i = 0; i < msgs.size(); ++i) {
-      cipher[2 * i] = pads[i][0] ^ msgs[i][0];
-      cipher[2 * i + 1] = pads[i][1] ^ msgs[i][1];
-    }
-    io_ctx->Send(io_ctx->NextRank(),
-                 yacl::ByteContainerView(cipher.data(),
-                                         cipher.size() * sizeof(uint128_t)),
-                 tag);
+    return pads;
   }
 
  private:
@@ -278,29 +271,14 @@ class ChosenOtKosReceiver {
     base_ot_ = yacl::crypto::BaseOtSend(base_ot_ctx, 128);
   }
 
-  std::vector<uint128_t> RecvOn(
+  std::vector<uint128_t> GeneratePads(
       const std::shared_ptr<yacl::link::Context>& io_ctx,
-      const std::vector<bool>& choices, std::string_view tag) const {
+      const std::vector<bool>& choices) const {
     auto choice_bits = ToChoiceBits(choices);
     std::vector<uint128_t> pads(choices.size());
     yacl::crypto::KosOtExtRecv(io_ctx, base_ot_, choice_bits,
-                               absl::MakeSpan(pads), false);
-
-    auto buf = io_ctx->Recv(io_ctx->NextRank(), tag);
-    const size_t expect_bytes = choices.size() * 2 * sizeof(uint128_t);
-    YACL_ENFORCE(static_cast<size_t>(buf.size()) == expect_bytes,
-                 "kos chosen-ot payload size mismatch, got={}, expect={}",
-                 buf.size(), expect_bytes);
-
-    std::vector<uint128_t> cipher(choices.size() * 2);
-    std::memcpy(cipher.data(), buf.data(), expect_bytes);
-
-    std::vector<uint128_t> out(choices.size(), 0);
-    for (size_t i = 0; i < choices.size(); ++i) {
-      const size_t idx = choices[i] ? 1 : 0;
-      out[i] = pads[i] ^ cipher[2 * i + idx];
-    }
-    return out;
+                              absl::MakeSpan(pads), false);
+    return pads;
   }
 
  private:
@@ -330,6 +308,13 @@ class ChosenOtSoftspokenSender {
                  yacl::ByteContainerView(cipher.data(),
                                          cipher.size() * sizeof(uint128_t)),
                  tag);
+  }
+
+  std::vector<std::array<uint128_t, 2>> SendPadsOn(
+      const std::shared_ptr<yacl::link::Context>& io_ctx, size_t count) {
+    std::vector<std::array<uint128_t, 2>> pads(count);
+    sender_.Send(io_ctx, absl::MakeSpan(pads), false);
+    return pads;
   }
 
  private:
@@ -368,6 +353,15 @@ class ChosenOtSoftspokenReceiver {
     return out;
   }
 
+  std::vector<uint128_t> RecvPadsOn(
+      const std::shared_ptr<yacl::link::Context>& io_ctx,
+      const std::vector<bool>& choices) {
+    auto choice_bits = ToChoiceBits(choices);
+    std::vector<uint128_t> pads(choices.size(), 0);
+    receiver_.Recv(io_ctx, choice_bits, absl::MakeSpan(pads), false);
+    return pads;
+  }
+
  private:
   yacl::crypto::SoftspokenOtExtReceiver receiver_;
 };
@@ -389,6 +383,7 @@ struct ReceiverResult {
 
 struct ValueReceiverResult {
   std::vector<uint128_t> values;
+  std::vector<uint8_t> valid;
   size_t bytes = 0;
   double time_s = 0;
 };
@@ -418,6 +413,13 @@ inline SenderResult RunSilentSenderRole(
 
   const auto begin = std::chrono::steady_clock::now();
   const size_t batch_items = SilentOteBatchItemCount();
+  const size_t session_n = std::min(batch_items, values.size());
+  osuCrypto::SilentOtExtSender sender;
+  sender.configure(session_n, 2, SilentOteThreadCount(options),
+                   osuCrypto::SilentSecType::Malicious,
+                   osuCrypto::SdNoiseDistribution::Stationary,
+                   SilentCompressionCode());
+  SilentPRNG prng(U128ToSilentBlock(yacl::crypto::FastRandU128()));
   size_t batch_idx = 0;
   for (size_t offset = 0; offset < values.size();
        offset += batch_items, ++batch_idx) {
@@ -432,23 +434,34 @@ inline SenderResult RunSilentSenderRole(
     }
 
     auto sock = ConnectOteSocket(address, true);
-    osuCrypto::SilentOtExtSender sender;
-    sender.configure(batch_n * 3, 2, SilentOteThreadCount(options),
-                     osuCrypto::SilentSecType::Malicious);
-    std::vector<std::array<SilentBlock, 2>> msgs(batch_n * 3);
-    for (size_t i = 0; i < batch_n; ++i) {
-      msgs[3 * i][0] = U128ToSilentBlock(values[offset + i]);
-      msgs[3 * i][1] = osuCrypto::ZeroBlock;
-      msgs[3 * i + 1][0] = U128ToSilentBlock(tags[offset + i]);
-      msgs[3 * i + 1][1] = osuCrypto::ZeroBlock;
-      msgs[3 * i + 2][0] = U128ToSilentBlock(aux_shares[offset + i]);
-      msgs[3 * i + 2][1] = osuCrypto::ZeroBlock;
-    }
-
-    SilentPRNG prng(U128ToSilentBlock(yacl::crypto::FastRandU128()));
-    coproto::sync_wait(sender.sendChosen(
-        osuCrypto::span<std::array<SilentBlock, 2>>(msgs.data(), msgs.size()),
+    std::vector<std::array<SilentBlock, 2>> rot_keys(session_n);
+    coproto::sync_wait(sender.silentSend(
+        osuCrypto::span<std::array<SilentBlock, 2>>(rot_keys.data(),
+                                                     rot_keys.size()),
         prng, sock));
+
+    std::vector<uint8_t> correction(tuple_rote::PackedBitBytes(session_n));
+    coproto::sync_wait(sock.recv(correction));
+    YACL_ENFORCE(correction.size() == tuple_rote::PackedBitBytes(session_n),
+                 "silent tuple OTE correction size mismatch, got={}, expect={}",
+                 correction.size(), tuple_rote::PackedBitBytes(session_n));
+
+    std::vector<SilentBlock> cipher(batch_n * 3);
+    for (size_t i = 0; i < batch_n; ++i) {
+      const size_t physical_active =
+          tuple_rote::GetPackedBit(correction, i) ? 1U : 0U;
+      const std::array<SilentBlock, 3> tuple = {
+          U128ToSilentBlock(values[offset + i]),
+          U128ToSilentBlock(tags[offset + i]),
+          U128ToSilentBlock(aux_shares[offset + i]),
+      };
+      const auto masked = tuple_rote::MaskTuple(
+          rot_keys[i][physical_active], offset + i, tuple);
+      for (size_t lane = 0; lane < masked.size(); ++lane) {
+        cipher[3 * i + lane] = masked[lane];
+      }
+    }
+    coproto::sync_wait(sock.send(std::move(cipher)));
     FlushOteSocket(sock, address, "sender");
     result.bytes +=
         static_cast<size_t>(sock.bytesSent() + sock.bytesReceived());
@@ -498,6 +511,13 @@ inline ReceiverResult RunSilentReceiverRole(
 
   const auto begin = std::chrono::steady_clock::now();
   const size_t batch_items = SilentOteBatchItemCount();
+  const size_t session_n = std::min(batch_items, choices.size());
+  osuCrypto::SilentOtExtReceiver receiver;
+  receiver.configure(session_n, 2, SilentOteThreadCount(options),
+                     osuCrypto::SilentSecType::Malicious,
+                     osuCrypto::SdNoiseDistribution::Stationary,
+                     SilentCompressionCode());
+  SilentPRNG prng(U128ToSilentBlock(yacl::crypto::FastRandU128()));
   size_t batch_idx = 0;
   for (size_t offset = 0; offset < choices.size();
        offset += batch_items, ++batch_idx) {
@@ -511,34 +531,40 @@ inline ReceiverResult RunSilentReceiverRole(
       OteDebugLog(oss.str());
     }
 
-    std::vector<bool> batch_choices(batch_n * 3, false);
-    for (size_t i = 0; i < batch_n; ++i) {
-      const bool choice = (choices[offset + i] & 1U) != 0U;
-      batch_choices[3 * i] = choice;
-      batch_choices[3 * i + 1] = choice;
-      batch_choices[3 * i + 2] = choice;
-    }
-
     auto sock = ConnectOteSocket(address, false);
-    osuCrypto::SilentOtExtReceiver receiver;
-    receiver.configure(batch_n * 3, 2, SilentOteThreadCount(options),
-                       osuCrypto::SilentSecType::Malicious);
-    auto choice_bits = ToSilentChoiceBits(batch_choices);
-    std::vector<SilentBlock> recv_blocks(batch_n * 3, osuCrypto::ZeroBlock);
-    SilentPRNG prng(U128ToSilentBlock(yacl::crypto::FastRandU128()));
-    coproto::sync_wait(receiver.receiveChosen(
-        choice_bits,
-        osuCrypto::span<SilentBlock>(recv_blocks.data(), recv_blocks.size()),
-        prng, sock));
+    SilentBitVector random_choices(session_n);
+    std::vector<SilentBlock> rot_keys(session_n, osuCrypto::ZeroBlock);
+    coproto::sync_wait(receiver.silentReceive(
+        random_choices,
+        osuCrypto::span<SilentBlock>(rot_keys.data(), rot_keys.size()), prng,
+        sock));
+
+    std::vector<uint8_t> correction(tuple_rote::PackedBitBytes(session_n), 0);
+    for (size_t i = 0; i < session_n; ++i) {
+      const bool desired =
+          i < batch_n && ((choices[offset + i] & 1U) != 0U);
+      tuple_rote::SetPackedBit(correction, i,
+                              static_cast<bool>(random_choices[i]) ^ desired);
+    }
+    coproto::sync_wait(sock.send(coproto::copy(correction)));
+
+    std::vector<SilentBlock> cipher(batch_n * 3);
+    coproto::sync_wait(sock.recv(cipher));
+    YACL_ENFORCE(cipher.size() == batch_n * 3,
+                 "silent tuple OTE cipher size mismatch, got={}, expect={}",
+                 cipher.size(), batch_n * 3);
     FlushOteSocket(sock, address, "receiver");
     result.bytes +=
         static_cast<size_t>(sock.bytesSent() + sock.bytesReceived());
 
     for (size_t i = 0; i < batch_n; ++i) {
-      result.values[offset + i] = SilentBlockToU128(recv_blocks[3 * i]);
-      result.tags[offset + i] = SilentBlockToU128(recv_blocks[3 * i + 1]);
-      result.aux_shares[offset + i] =
-          SilentBlockToU128(recv_blocks[3 * i + 2]);
+      const std::array<SilentBlock, 3> masked = {
+          cipher[3 * i], cipher[3 * i + 1], cipher[3 * i + 2]};
+      const auto tuple =
+          tuple_rote::MaskTuple(rot_keys[i], offset + i, masked);
+      result.values[offset + i] = SilentBlockToU128(tuple[0]);
+      result.tags[offset + i] = SilentBlockToU128(tuple[1]);
+      result.aux_shares[offset + i] = SilentBlockToU128(tuple[2]);
     }
 
     {
@@ -585,6 +611,13 @@ inline SenderResult RunSilentEqSenderRole(
 
   const auto begin = std::chrono::steady_clock::now();
   const size_t batch_items = SilentOteBatchItemCount();
+  const size_t session_n = std::min(batch_items, values.size());
+  osuCrypto::SilentOtExtSender sender;
+  sender.configure(session_n, 2, SilentOteThreadCount(options),
+                   osuCrypto::SilentSecType::Malicious,
+                   osuCrypto::SdNoiseDistribution::Stationary,
+                   SilentCompressionCode());
+  SilentPRNG prng(U128ToSilentBlock(yacl::crypto::FastRandU128()));
   size_t batch_idx = 0;
   for (size_t offset = 0; offset < values.size();
        offset += batch_items, ++batch_idx) {
@@ -599,28 +632,38 @@ inline SenderResult RunSilentEqSenderRole(
     }
 
     auto sock = ConnectOteSocket(address, true);
-    osuCrypto::SilentOtExtSender sender;
-    sender.configure(batch_n * 3, 2, SilentOteThreadCount(options),
-                     osuCrypto::SilentSecType::Malicious);
-    std::vector<std::array<SilentBlock, 2>> msgs(batch_n * 3);
-    for (size_t i = 0; i < batch_n; ++i) {
-      const size_t share_bit =
-          static_cast<size_t>(sender_share[offset + i] & 1U);
-      msgs[3 * i][0] = osuCrypto::ZeroBlock;
-      msgs[3 * i][1] = osuCrypto::ZeroBlock;
-      msgs[3 * i][share_bit] = U128ToSilentBlock(values[offset + i]);
-      msgs[3 * i + 1][0] = osuCrypto::ZeroBlock;
-      msgs[3 * i + 1][1] = osuCrypto::ZeroBlock;
-      msgs[3 * i + 1][share_bit] = U128ToSilentBlock(tags[offset + i]);
-      msgs[3 * i + 2][0] = osuCrypto::ZeroBlock;
-      msgs[3 * i + 2][1] = osuCrypto::ZeroBlock;
-      msgs[3 * i + 2][share_bit] = U128ToSilentBlock(aux_shares[offset + i]);
-    }
-
-    SilentPRNG prng(U128ToSilentBlock(yacl::crypto::FastRandU128()));
-    coproto::sync_wait(sender.sendChosen(
-        osuCrypto::span<std::array<SilentBlock, 2>>(msgs.data(), msgs.size()),
+    std::vector<std::array<SilentBlock, 2>> rot_keys(session_n);
+    coproto::sync_wait(sender.silentSend(
+        osuCrypto::span<std::array<SilentBlock, 2>>(rot_keys.data(),
+                                                     rot_keys.size()),
         prng, sock));
+
+    std::vector<uint8_t> correction(tuple_rote::PackedBitBytes(session_n));
+    coproto::sync_wait(sock.recv(correction));
+    YACL_ENFORCE(
+        correction.size() == tuple_rote::PackedBitBytes(session_n),
+        "silent tuple EQOTE correction size mismatch, got={}, expect={}",
+        correction.size(), tuple_rote::PackedBitBytes(session_n));
+
+    std::vector<SilentBlock> cipher(batch_n * 3);
+    for (size_t i = 0; i < batch_n; ++i) {
+      const size_t logical_active =
+          static_cast<size_t>(sender_share[offset + i] & 1U);
+      const size_t physical_active =
+          logical_active ^
+          static_cast<size_t>(tuple_rote::GetPackedBit(correction, i));
+      const std::array<SilentBlock, 3> tuple = {
+          U128ToSilentBlock(values[offset + i]),
+          U128ToSilentBlock(tags[offset + i]),
+          U128ToSilentBlock(aux_shares[offset + i]),
+      };
+      const auto masked = tuple_rote::MaskTuple(
+          rot_keys[i][physical_active], offset + i, tuple);
+      for (size_t lane = 0; lane < masked.size(); ++lane) {
+        cipher[3 * i + lane] = masked[lane];
+      }
+    }
+    coproto::sync_wait(sock.send(std::move(cipher)));
     FlushOteSocket(sock, address, "sender");
     result.bytes +=
         static_cast<size_t>(sock.bytesSent() + sock.bytesReceived());
@@ -671,6 +714,13 @@ inline ReceiverResult RunSilentEqReceiverRole(
 
   const auto begin = std::chrono::steady_clock::now();
   const size_t batch_items = SilentOteBatchItemCount();
+  const size_t session_n = std::min(batch_items, receiver_share.size());
+  osuCrypto::SilentOtExtReceiver receiver;
+  receiver.configure(session_n, 2, SilentOteThreadCount(options),
+                     osuCrypto::SilentSecType::Malicious,
+                     osuCrypto::SdNoiseDistribution::Stationary,
+                     SilentCompressionCode());
+  SilentPRNG prng(U128ToSilentBlock(yacl::crypto::FastRandU128()));
   size_t batch_idx = 0;
   for (size_t offset = 0; offset < receiver_share.size();
        offset += batch_items, ++batch_idx) {
@@ -685,34 +735,40 @@ inline ReceiverResult RunSilentEqReceiverRole(
       EqOteDebugLog(oss.str());
     }
 
-    std::vector<bool> batch_choices(batch_n * 3, false);
-    for (size_t i = 0; i < batch_n; ++i) {
-      const bool choice = (receiver_share[offset + i] & 1U) != 0U;
-      batch_choices[3 * i] = choice;
-      batch_choices[3 * i + 1] = choice;
-      batch_choices[3 * i + 2] = choice;
-    }
-
     auto sock = ConnectOteSocket(address, false);
-    osuCrypto::SilentOtExtReceiver receiver;
-    receiver.configure(batch_n * 3, 2, SilentOteThreadCount(options),
-                       osuCrypto::SilentSecType::Malicious);
-    auto choice_bits = ToSilentChoiceBits(batch_choices);
-    std::vector<SilentBlock> recv_blocks(batch_n * 3, osuCrypto::ZeroBlock);
-    SilentPRNG prng(U128ToSilentBlock(yacl::crypto::FastRandU128()));
-    coproto::sync_wait(receiver.receiveChosen(
-        choice_bits,
-        osuCrypto::span<SilentBlock>(recv_blocks.data(), recv_blocks.size()),
-        prng, sock));
+    SilentBitVector random_choices(session_n);
+    std::vector<SilentBlock> rot_keys(session_n, osuCrypto::ZeroBlock);
+    coproto::sync_wait(receiver.silentReceive(
+        random_choices,
+        osuCrypto::span<SilentBlock>(rot_keys.data(), rot_keys.size()), prng,
+        sock));
+
+    std::vector<uint8_t> correction(tuple_rote::PackedBitBytes(session_n), 0);
+    for (size_t i = 0; i < session_n; ++i) {
+      const bool desired = i < batch_n &&
+                           ((receiver_share[offset + i] & 1U) != 0U);
+      tuple_rote::SetPackedBit(correction, i,
+                              static_cast<bool>(random_choices[i]) ^ desired);
+    }
+    coproto::sync_wait(sock.send(coproto::copy(correction)));
+
+    std::vector<SilentBlock> cipher(batch_n * 3);
+    coproto::sync_wait(sock.recv(cipher));
+    YACL_ENFORCE(cipher.size() == batch_n * 3,
+                 "silent tuple EQOTE cipher size mismatch, got={}, expect={}",
+                 cipher.size(), batch_n * 3);
     FlushOteSocket(sock, address, "receiver");
     result.bytes +=
         static_cast<size_t>(sock.bytesSent() + sock.bytesReceived());
 
     for (size_t i = 0; i < batch_n; ++i) {
-      result.values[offset + i] = SilentBlockToU128(recv_blocks[3 * i]);
-      result.tags[offset + i] = SilentBlockToU128(recv_blocks[3 * i + 1]);
-      result.aux_shares[offset + i] =
-          SilentBlockToU128(recv_blocks[3 * i + 2]);
+      const std::array<SilentBlock, 3> masked = {
+          cipher[3 * i], cipher[3 * i + 1], cipher[3 * i + 2]};
+      const auto tuple =
+          tuple_rote::MaskTuple(rot_keys[i], offset + i, masked);
+      result.values[offset + i] = SilentBlockToU128(tuple[0]);
+      result.tags[offset + i] = SilentBlockToU128(tuple[1]);
+      result.aux_shares[offset + i] = SilentBlockToU128(tuple[2]);
     }
 
     {
@@ -766,6 +822,8 @@ inline SenderResult RunSenderRole(
   OteDebugLog("sender base_ot start");
   ChosenOtKosSender sender(base_ctx);
   OteDebugLog("sender base_ot done");
+  auto extension_ctx = SpawnOteContext(ctx, "psu_ote_extension");
+  auto pads = sender.GeneratePads(extension_ctx, values.size() * 3);
 
   const size_t batch_items = OteBatchItemCount();
   for (size_t offset = 0; offset < values.size(); offset += batch_items) {
@@ -777,19 +835,23 @@ inline SenderResult RunSenderRole(
       OteDebugLog(oss.str());
     }
 
-    std::vector<std::array<uint128_t, 2>> msgs(batch_n * 3);
+    std::vector<uint128_t> cipher(batch_n * 6);
     for (size_t i = 0; i < batch_n; ++i) {
-      msgs[3 * i][0] = values[offset + i];
-      msgs[3 * i][1] = 0;
-      msgs[3 * i + 1][0] = tags[offset + i];
-      msgs[3 * i + 1][1] = 0;
-      msgs[3 * i + 2][0] = aux_shares[offset + i];
-      msgs[3 * i + 2][1] = 0;
+      const std::array<uint128_t, 3> tuple = {
+          values[offset + i], tags[offset + i], aux_shares[offset + i]};
+      for (size_t lane = 0; lane < tuple.size(); ++lane) {
+        const size_t pad_index = 3 * (offset + i) + lane;
+        cipher[6 * i + 2 * lane] = pads[pad_index][0] ^ tuple[lane];
+        cipher[6 * i + 2 * lane + 1] = pads[pad_index][1];
+      }
     }
 
     auto io_ctx =
         SpawnOteContext(ctx, "psu_ote_batch_" + std::to_string(offset));
-    sender.SendOn(io_ctx, absl::MakeSpan(msgs), kOteCipherTag);
+    io_ctx->Send(io_ctx->NextRank(),
+                 yacl::ByteContainerView(cipher.data(),
+                                         cipher.size() * sizeof(uint128_t)),
+                 kOteCipherTag);
 
     {
       std::ostringstream oss;
@@ -842,6 +904,16 @@ inline ReceiverResult RunReceiverRole(
   ChosenOtKosReceiver receiver(base_ctx);
   OteDebugLog("receiver base_ot done");
 
+  std::vector<bool> all_choices(choices.size() * 3, false);
+  for (size_t i = 0; i < choices.size(); ++i) {
+    const bool choice = (choices[i] & 1U) != 0U;
+    all_choices[3 * i] = choice;
+    all_choices[3 * i + 1] = choice;
+    all_choices[3 * i + 2] = choice;
+  }
+  auto extension_ctx = SpawnOteContext(ctx, "psu_ote_extension");
+  auto pads = receiver.GeneratePads(extension_ctx, all_choices);
+
   const size_t batch_items = OteBatchItemCount();
   for (size_t offset = 0; offset < choices.size(); offset += batch_items) {
     const size_t batch_n = std::min(batch_items, choices.size() - offset);
@@ -852,25 +924,24 @@ inline ReceiverResult RunReceiverRole(
       OteDebugLog(oss.str());
     }
 
-    std::vector<bool> batch_choices(batch_n * 3, false);
-    for (size_t i = 0; i < batch_n; ++i) {
-      const bool choice = (choices[offset + i] & 1U) != 0U;
-      batch_choices[3 * i] = choice;
-      batch_choices[3 * i + 1] = choice;
-      batch_choices[3 * i + 2] = choice;
-    }
-
     auto io_ctx =
         SpawnOteContext(ctx, "psu_ote_batch_" + std::to_string(offset));
-    auto recv_blocks = receiver.RecvOn(io_ctx, batch_choices, kOteCipherTag);
-    YACL_ENFORCE(recv_blocks.size() == batch_n * 3,
-                 "ote recv block count mismatch, got={}, expect={}",
-                 recv_blocks.size(), batch_n * 3);
+    auto buf = io_ctx->Recv(io_ctx->NextRank(), kOteCipherTag);
+    const size_t expect_bytes = batch_n * 6 * sizeof(uint128_t);
+    YACL_ENFORCE(static_cast<size_t>(buf.size()) == expect_bytes,
+                 "kos OTE payload size mismatch, got={}, expect={}",
+                 buf.size(), expect_bytes);
+    std::vector<uint128_t> cipher(batch_n * 6);
+    std::memcpy(cipher.data(), buf.data(), expect_bytes);
 
     for (size_t i = 0; i < batch_n; ++i) {
-      result.values[offset + i] = recv_blocks[3 * i];
-      result.tags[offset + i] = recv_blocks[3 * i + 1];
-      result.aux_shares[offset + i] = recv_blocks[3 * i + 2];
+      const size_t branch = (choices[offset + i] & 1U) != 0U ? 1U : 0U;
+      result.values[offset + i] =
+          pads[3 * (offset + i)] ^ cipher[6 * i + branch];
+      result.tags[offset + i] = pads[3 * (offset + i) + 1] ^
+                                cipher[6 * i + 2 + branch];
+      result.aux_shares[offset + i] = pads[3 * (offset + i) + 2] ^
+                                      cipher[6 * i + 4 + branch];
     }
 
     {
@@ -929,6 +1000,8 @@ inline SenderResult RunEqSenderRole(
   EqOteDebugLog("sender base_ot start");
   ChosenOtKosSender sender(base_ctx);
   EqOteDebugLog("sender base_ot done");
+  auto extension_ctx = SpawnOteContext(ctx, "psu_eqote_extension");
+  auto pads = sender.GeneratePads(extension_ctx, values.size() * 3);
 
   const size_t batch_items = OteBatchItemCount();
   for (size_t offset = 0; offset < values.size(); offset += batch_items) {
@@ -940,24 +1013,26 @@ inline SenderResult RunEqSenderRole(
       EqOteDebugLog(oss.str());
     }
 
-    std::vector<std::array<uint128_t, 2>> msgs(batch_n * 3);
+    std::vector<uint128_t> cipher(batch_n * 6);
     for (size_t i = 0; i < batch_n; ++i) {
-      const size_t share_bit =
+      const size_t active_branch =
           static_cast<size_t>(sender_share[offset + i] & 1U);
-      msgs[3 * i][0] = 0;
-      msgs[3 * i][1] = 0;
-      msgs[3 * i][share_bit] = values[offset + i];
-      msgs[3 * i + 1][0] = 0;
-      msgs[3 * i + 1][1] = 0;
-      msgs[3 * i + 1][share_bit] = tags[offset + i];
-      msgs[3 * i + 2][0] = 0;
-      msgs[3 * i + 2][1] = 0;
-      msgs[3 * i + 2][share_bit] = aux_shares[offset + i];
+      const std::array<uint128_t, 3> tuple = {
+          values[offset + i], tags[offset + i], aux_shares[offset + i]};
+      for (size_t lane = 0; lane < tuple.size(); ++lane) {
+        const size_t pad_index = 3 * (offset + i) + lane;
+        cipher[6 * i + 2 * lane] = pads[pad_index][0];
+        cipher[6 * i + 2 * lane + 1] = pads[pad_index][1];
+        cipher[6 * i + 2 * lane + active_branch] ^= tuple[lane];
+      }
     }
 
     auto io_ctx =
         SpawnOteContext(ctx, "psu_eqote_batch_" + std::to_string(offset));
-    sender.SendOn(io_ctx, absl::MakeSpan(msgs), kEqOteCipherTag);
+    io_ctx->Send(io_ctx->NextRank(),
+                 yacl::ByteContainerView(cipher.data(),
+                                         cipher.size() * sizeof(uint128_t)),
+                 kEqOteCipherTag);
 
     {
       std::ostringstream oss;
@@ -1011,6 +1086,16 @@ inline ReceiverResult RunEqReceiverRole(
   ChosenOtKosReceiver receiver(base_ctx);
   EqOteDebugLog("receiver base_ot done");
 
+  std::vector<bool> all_choices(receiver_share.size() * 3, false);
+  for (size_t i = 0; i < receiver_share.size(); ++i) {
+    const bool choice = (receiver_share[i] & 1U) != 0U;
+    all_choices[3 * i] = choice;
+    all_choices[3 * i + 1] = choice;
+    all_choices[3 * i + 2] = choice;
+  }
+  auto extension_ctx = SpawnOteContext(ctx, "psu_eqote_extension");
+  auto pads = receiver.GeneratePads(extension_ctx, all_choices);
+
   const size_t batch_items = OteBatchItemCount();
   for (size_t offset = 0; offset < receiver_share.size();
        offset += batch_items) {
@@ -1023,26 +1108,25 @@ inline ReceiverResult RunEqReceiverRole(
       EqOteDebugLog(oss.str());
     }
 
-    std::vector<bool> batch_choices(batch_n * 3, false);
-    for (size_t i = 0; i < batch_n; ++i) {
-      const bool choice = (receiver_share[offset + i] & 1U) != 0U;
-      batch_choices[3 * i] = choice;
-      batch_choices[3 * i + 1] = choice;
-      batch_choices[3 * i + 2] = choice;
-    }
-
     auto io_ctx =
         SpawnOteContext(ctx, "psu_eqote_batch_" + std::to_string(offset));
-    auto recv_blocks =
-        receiver.RecvOn(io_ctx, batch_choices, kEqOteCipherTag);
-    YACL_ENFORCE(recv_blocks.size() == batch_n * 3,
-                 "eqote recv block count mismatch, got={}, expect={}",
-                 recv_blocks.size(), batch_n * 3);
+    auto buf = io_ctx->Recv(io_ctx->NextRank(), kEqOteCipherTag);
+    const size_t expect_bytes = batch_n * 6 * sizeof(uint128_t);
+    YACL_ENFORCE(static_cast<size_t>(buf.size()) == expect_bytes,
+                 "kos EQOTE payload size mismatch, got={}, expect={}",
+                 buf.size(), expect_bytes);
+    std::vector<uint128_t> cipher(batch_n * 6);
+    std::memcpy(cipher.data(), buf.data(), expect_bytes);
 
     for (size_t i = 0; i < batch_n; ++i) {
-      result.values[offset + i] = recv_blocks[3 * i];
-      result.tags[offset + i] = recv_blocks[3 * i + 1];
-      result.aux_shares[offset + i] = recv_blocks[3 * i + 2];
+      const size_t branch =
+          (receiver_share[offset + i] & 1U) != 0U ? 1U : 0U;
+      result.values[offset + i] =
+          pads[3 * (offset + i)] ^ cipher[6 * i + branch];
+      result.tags[offset + i] = pads[3 * (offset + i) + 1] ^
+                                cipher[6 * i + 2 + branch];
+      result.aux_shares[offset + i] = pads[3 * (offset + i) + 2] ^
+                                      cipher[6 * i + 4 + branch];
     }
 
     {
@@ -1104,18 +1188,24 @@ inline SenderResult RunEqValueSenderRole(
       EqOteDebugLog(oss.str());
     }
 
-    std::vector<std::array<uint128_t, 2>> msgs(batch_n);
+    auto io_ctx =
+        SpawnOteContext(ctx, "sh_psu_eqote_batch_" + std::to_string(offset));
+    auto pads = sender.SendPadsOn(io_ctx, batch_n);
+    std::vector<uint128_t> cipher(batch_n * 2);
     for (size_t i = 0; i < batch_n; ++i) {
       const size_t share_bit =
           static_cast<size_t>(sender_share[offset + i] & 1U);
-      msgs[i][0] = 0;
-      msgs[i][1] = 0;
-      msgs[i][share_bit] = values[offset + i];
+      const SilentBlock key = U128ToSilentBlock(pads[i][share_bit]);
+      cipher[2 * i] = values[offset + i] ^ SilentBlockToU128(
+          tuple_rote::ExpandPad(key, offset + i, 0));
+      cipher[2 * i + 1] =
+          tuple_rote::ValueValidityMarker() ^ SilentBlockToU128(
+              tuple_rote::ExpandPad(key, offset + i, 1));
     }
-
-    auto io_ctx =
-        SpawnOteContext(ctx, "sh_psu_eqote_batch_" + std::to_string(offset));
-    sender.SendOn(io_ctx, absl::MakeSpan(msgs), kEqOteValueCipherTag);
+    io_ctx->Send(io_ctx->NextRank(),
+                 yacl::ByteContainerView(cipher.data(),
+                                         cipher.size() * sizeof(uint128_t)),
+                 kEqOteValueCipherTag);
 
     {
       std::ostringstream oss;
@@ -1145,6 +1235,7 @@ inline ValueReceiverResult RunEqValueReceiverRole(
 
   ValueReceiverResult result;
   result.values.assign(receiver_share.size(), 0);
+  result.valid.assign(receiver_share.size(), 0);
   if (receiver_share.empty()) {
     return result;
   }
@@ -1184,14 +1275,23 @@ inline ValueReceiverResult RunEqValueReceiverRole(
 
     auto io_ctx =
         SpawnOteContext(ctx, "sh_psu_eqote_batch_" + std::to_string(offset));
-    auto recv_blocks =
-        receiver.RecvOn(io_ctx, batch_choices, kEqOteValueCipherTag);
-    YACL_ENFORCE(recv_blocks.size() == batch_n,
-                 "eqote value recv block count mismatch, got={}, expect={}",
-                 recv_blocks.size(), batch_n);
+    auto pads = receiver.RecvPadsOn(io_ctx, batch_choices);
+    auto buf = io_ctx->Recv(io_ctx->NextRank(), kEqOteValueCipherTag);
+    const size_t expect_bytes = batch_n * 2 * sizeof(uint128_t);
+    YACL_ENFORCE(static_cast<size_t>(buf.size()) == expect_bytes,
+                 "eqote value payload size mismatch, got={}, expect={}",
+                 buf.size(), expect_bytes);
+    std::vector<uint128_t> cipher(batch_n * 2);
+    std::memcpy(cipher.data(), buf.data(), expect_bytes);
 
     for (size_t i = 0; i < batch_n; ++i) {
-      result.values[offset + i] = recv_blocks[i];
+      const SilentBlock key = U128ToSilentBlock(pads[i]);
+      result.values[offset + i] = cipher[2 * i] ^ SilentBlockToU128(
+          tuple_rote::ExpandPad(key, offset + i, 0));
+      const uint128_t marker = cipher[2 * i + 1] ^ SilentBlockToU128(
+          tuple_rote::ExpandPad(key, offset + i, 1));
+      result.valid[offset + i] = static_cast<uint8_t>(
+          marker == tuple_rote::ValueValidityMarker());
     }
 
     {

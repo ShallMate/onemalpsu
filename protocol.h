@@ -28,10 +28,30 @@ enum class OteBackend {
   kSilent = 1,
 };
 
+enum class SecurityProfile {
+  kSemiHonest = 0,
+  kMaliciousSenderPrototype = 1,
+  kMaliciousSender = 2,
+};
+
+enum class SsoprfBackend {
+  kAprr24Raw = 0,
+  kAprr24OneSidedChecked = 1,
+};
+
+enum class PeqtBackend {
+  kSemiHonestGmw = 0,
+  kOneSidedAuthenticatedGmw = 1,
+};
+
 struct ProtocolOptions {
   OkvsBackend okvs_backend = OkvsBackend::kBaxos;
   size_t party_threads = 1;
+  size_t statistical_security = 40;
   OteBackend ote_backend = OteBackend::kKos;
+  SecurityProfile security_profile = SecurityProfile::kSemiHonest;
+  SsoprfBackend ssoprf_backend = SsoprfBackend::kAprr24Raw;
+  PeqtBackend peqt_backend = PeqtBackend::kSemiHonestGmw;
   std::string ssoprf_address;
   std::string oprf_address;
   std::string ote_address;
@@ -76,6 +96,7 @@ struct PsuResult {
   size_t peqt_width_bits = 0;
   OkvsBackend okvs_backend = OkvsBackend::kBaxos;
   OteBackend ote_backend = OteBackend::kKos;
+  SecurityProfile security_profile = SecurityProfile::kSemiHonest;
   PsuVariant variant = PsuVariant::kClassic;
 };
 
@@ -129,6 +150,8 @@ const char* OkvsBackendName(OkvsBackend okvs_backend);
 const char* OteBackendName(OteBackend ote_backend);
 
 const char* PsuVariantName(PsuVariant variant);
+
+const char* SecurityProfileName(SecurityProfile security_profile);
 
 bool CheckMembershipVector(const std::vector<uint128_t>& sender_set,
                            const std::vector<uint128_t>& receiver_set,
