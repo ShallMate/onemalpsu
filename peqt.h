@@ -194,7 +194,7 @@ inline size_t ActivePeqtBatchItemCount() {
         return static_cast<size_t>(parsed);
       }
     }
-    return static_cast<size_t>(1) << 14;
+    return static_cast<size_t>(1) << 13;
   }();
   return batch_items;
 }

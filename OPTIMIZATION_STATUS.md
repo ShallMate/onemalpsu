@@ -3,7 +3,7 @@
 更新时间：2026-08-05
 工作目录：`/home/lgw/yacl/examples/onemalpsu`
 论文：`paper.md`
-仓库父提交：`1823463390a92c5a7f3dd8bebdcc6261f1ef7ca1`
+仓库父提交：`3c2fec8915f44b331ecc7fbca06b92e7f0865be1`
 本文描述：该提交之上的本轮实现与实测结果
 
 ## 1. 结论先写清楚
@@ -367,7 +367,7 @@ output_mask: 对计算出的 P1 output share 重新认证
 
 ### 5.4 persistent Stationary lane 和内存布局
 
-active PEQT 现在不是每个 `2^14` batch 新建一次完整会话：
+active PEQT 现在不是每个 `2^13` batch 新建一次完整会话：
 
 - 每条并发 lane 只建立一个 coproto socket；
 - 每条 lane 只采样一个全局 `Delta` 和 session id；
@@ -396,7 +396,7 @@ Stationary 在这里表示 base-extension state 可持续复用，不表示 expa
 5. equality width 原来是 80 bit，不是现在的 62 bit；
 6. production circuit 还构造大量 `addPrint` node/string。
 
-改成 Stationary + Tungsten，并保留真实单线程预算后，当前 `sh_psu 2^20` receiver 是 8.335 秒。也就是说，半诚实分支没有因为 active GMW 变慢；它走独立的普通 GMW 后端。其余约 8 秒主要都在 Step 2 的 raw APRR24、OKVS 和普通 GMW preprocessing/online，而不是最终 EQOTE。
+改成 Stationary + Tungsten，并保留真实单线程预算后，当前 `sh_psu 2^20` receiver 是 8.351 秒。也就是说，半诚实分支没有因为 active GMW 变慢；它走独立的普通 GMW 后端。其余约 8 秒主要都在 Step 2 的 raw APRR24、OKVS 和普通 GMW preprocessing/online，而不是最终 EQOTE。
 
 ## 7. 这次实际修改了什么
 
@@ -439,8 +439,11 @@ kMaliciousSender:
 - 修复 thread budget，使 `parallel_batches * gmw_threads <= party_threads`；
 - 半诚实 triple generator 改为单 Stationary instance；
 - 新增独立 active GMW backend；
-- active backend 默认内部 batch 为 `2^14`，半诚实 backend 默认为 `2^17`；
-- active backend 增加 persistent lane、同一 lane 的 global `Delta`、8-way TMMO、AuthView/ping-pong wire storage 和融合 MAC aggregation。
+- active backend 默认内部 batch 由 `2^14` 调为 `2^13`，半诚实 backend 仍为 `2^17`；
+- active backend 增加 persistent lane、同一 lane 的 global `Delta`、8-way TMMO、AuthView/ping-pong wire storage 和融合 MAC aggregation；
+- `SilentOtExtSender/Receiver::configure()` 现在仅在所需 COT 数变化时调用。此前虽然对象跨 batch 保留，但每批重新 `configure()` 会把 Stationary PPRF 的 expanded 状态重置，实际上没有复用；现在相同尺寸的连续 batch 真正复用 base-correlation/PPRF 状态，每批 expanded COT 仍由内部 counter 保证 fresh；
+- active COT 的 share 改为一个 flat arena，input mask、两个 cross-choice 和 output mask 都是 view；authentication block 直接 view 到 libOTe 持有的 `mA/mB`，删除多份百万 block 拷贝；
+- `n` 为 128 的倍数时，active 输入按 128 item 调用 `transpose128` 直接生成 bit-sliced wires；任意尾 batch 仍保留标量正确性路径。
 
 ### 7.4 OTE/EQOTE
 
@@ -452,10 +455,19 @@ kMaliciousSender:
 ### 7.5 OKVS 和 union
 
 - BandOKVS `1.03n` 改为向上取整；
-- public seed 改为 session-specific；
+- public seed 改为 session-specific，并且现在真实进入 band layout 的 AES hash；原实现只用该 seed 初始化 free variables，band matrix 仍固定为 `AES(ZeroBlock)`，所以失败重试并不会换矩阵；
+- 修复 band elimination 的 zero-row 死循环：XOR 消元得到 `raw_band==0` 时不再继续右移零值；若 RHS 非零则返回失败并使用新 public layout seed 重试，最多 32 次；
+- BandOKVS 的 band 临时数组改为 RAII owner，消除 `malloc` 后未释放；
 - Baxos 按 `n/(8*thread_budget)` 选择 cache-sized、2 的幂 bin，默认约束在 `2^12..2^15`，并提供显式环境变量覆盖；
 - union 从弱 `high64 XOR low64` unordered hash 改为 sort/unique；
 - 测试检查改为排序 + binary search，避免恶意输入 hash flooding。
+
+### 7.7 OKVS payload 生命周期
+
+- receiver 直接在一个 `yacl::Buffer` 中编码 `[public_seed | OKVS blocks]`，随后用 move 发送，不再先构造 encoding vector 再复制到 payload；
+- sender 直接从接收 buffer 的第 1 个 block 后解码，不再复制出临时 `p` vector；
+- receiver 的本地 PRF values/payload 和 sender 的接收 buffer 都在进入 PEQT 前离开作用域；
+- 这项修改减少了临时拷贝和 live range，但 `2^20` 的峰值 RSS 仍由 active Stationary COT/PPRF workspace 决定，因此不能把它误写成已解决全部内存瓶颈。
 
 ### 7.6 checked APRR24 基础件的本轮修复
 
@@ -500,65 +512,68 @@ kMaliciousSender:
 
 | 指标 | 值 |
 | --- | ---: |
-| sender protocol time | 8.166 s |
-| receiver protocol time | 8.335 s |
+| sender protocol time | 8.173 s |
+| receiver protocol time | 8.351 s |
 | total communication | 345.438 MB |
 | raw SSOPRF communication | 256.048 MB |
 | OKVS/link communication | 16.481 MB |
 | semi-honest PEQT communication | 32.886 MB |
-| value-only EQOTE time | 约 0.126 s |
+| Step 2 receiver time | 8.061 s |
+| value-only EQOTE time | 0.129 s |
 | value-only EQOTE communication | 40.024 MB |
-| maximum RSS | 570,628 KB |
+| maximum RSS | 576,960 KB |
 | union | 2,096,452，正确 |
 
-同一真实单线程口径下，旧 compression/default 路径 receiver 约 27.614 秒。当前 Tungsten 路径 receiver 为 8.335 秒，约为旧时间的 30.2%。半诚实调用链和普通 GMW 后端没有被 active GMW 替换。
+同一真实单线程口径下，旧 compression/default 路径 receiver 约 27.614 秒。当前 Tungsten 路径 receiver 为 8.351 秒，约为旧时间的 30.2%。半诚实调用链和普通 GMW 后端没有被 active GMW 替换。
 
 ### 8.3 active `psu` 当前结果
 
-active GMW 第一版仍保留额外 shuffle sacrifice：
+active GMW 从第一版到当前版本的同规模变化如下。表中“旧 persistent”仍然每批重新调用 `configure()`，所以对象虽保留却没有真正复用 Stationary PPRF；“当前”才是修复后的真实复用。
 
-| 指标 | 第一版 active | 先前 committed-choice AND | 本轮 persistent/TMMO | 第一版到本轮 |
-| --- | ---: | ---: | ---: | ---: |
-| receiver time | 119.469 s | 39.632 s | 37.592 s | -68.5% |
-| total communication | 516.027 MB | 417.433 MB | 401.418 MB | -22.2% |
-| PEQT communication | 172.832 MB | 74.238 MB | 58.223 MB | -66.3% |
-| final OTE time | 0.154 s | 0.156 s | 0.148 s | 基本不变 |
-| final OTE communication | 48.589 MB | 48.589 MB | 48.589 MB | 不变 |
-| maximum RSS | 1,524,628 KB | 866,916 KB | 841,764 KB | -44.8% |
+| 指标 | 第一版 active | committed-choice AND | 旧 persistent/TMMO | 当前 true-Stationary + arena | 第一版到当前 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| receiver time | 119.469 s | 39.632 s | 37.592 s | 30.247 s | -74.7% |
+| total communication | 516.027 MB | 417.433 MB | 401.418 MB | 390.852 MB | -24.3% |
+| PEQT communication | 172.832 MB | 74.238 MB | 58.223 MB | 47.657 MB | -72.4% |
+| final OTE time | 0.154 s | 0.156 s | 0.148 s | 0.151 s | 基本不变 |
+| final OTE communication | 48.589 MB | 48.589 MB | 48.589 MB | 48.589 MB | 不变 |
+| maximum RSS | 1,524,628 KB | 866,916 KB | 841,764 KB | 683,016 KB | -55.2% |
 
-当前完整结果：
+当前默认 batch `2^13` 的完整结果：
 
 | 指标 | sender | receiver |
 | --- | ---: | ---: |
-| total time | 37.114 s | 37.592 s |
-| total communication | 401.418 MB | 401.418 MB |
-| step 2 time | 36.180 s | 36.098 s |
-| step 2 communication | 330.752 MB | 330.752 MB |
+| total time | 29.768 s | 30.247 s |
+| total communication | 390.852 MB | 390.852 MB |
+| step 2 receiver time | - | 28.782 s |
+| step 2 communication | 320.186 MB | 320.186 MB |
 | raw SSOPRF communication | 256.048 MB | 256.048 MB |
 | OKVS/link communication | 16.481 MB | 16.481 MB |
-| authenticated PEQT communication | 58.223 MB | 58.223 MB |
-| outer OPRF time | 0.780 s | 0.884 s |
+| authenticated PEQT communication | 47.657 MB | 47.657 MB |
+| outer OPRF receiver time | - | 0.859 s |
 | outer OPRF communication | 22.077 MB | 22.077 MB |
-| final OTE time | 0.150 s | 0.148 s |
+| final OTE receiver time | - | 0.151 s |
 | final OTE communication | 48.589 MB | 48.589 MB |
 | union | - | 2,096,452，正确 |
 
-外层 wall time 37.98 秒，Maximum resident set size 841,764 KB，0 swaps。
+Maximum resident set size 为 683,016 KB。相对本轮开始前的旧 persistent/TMMO 版本，receiver 时间下降约 19.5%，总通信减少 10.566 MB，active PEQT 通信减少 10.566 MB，峰值 RSS 减少 158,748 KB。相对 `soluation.md` 记录的 39.632 秒基线，receiver 时间下降约 23.7%。
 
-本轮还实测了 active batch `2^15=32768`：receiver 38.995 秒、总通信 395.680 MB、PEQT 52.485 MB、Maximum RSS 1,272,008 KB。它只比 `2^14` 少 5.738 MB PEQT 通信，却增加约 430 MB 峰值内存且没有时间收益，所以 `2^20` 默认仍保留 `2^14`。
+当前代码还实测了 true-Stationary batch `2^14`：receiver 约 29.74 秒、总通信 390.125 MB、PEQT 约 46.93 MB、Maximum RSS 735,216 KB。它比 `2^13` 快约 0.51 秒并少约 0.73 MB 通信，但增加约 52 MB 峰值内存。考虑 `2^20` 内存目标以及 `2^18` 上 `2^13` 还略快于 `2^14`，默认选 `2^13`；追求最低 LAN latency 时可显式设 `ONEMALPSU_ACTIVE_PEQT_BATCH_ITEMS=16384` 使用 `2^14`。
 
-同一 `2^14` 配置下，`psu_eqote` 的 `2^20` canonical-share 路径也完整通过：receiver 37.624 秒、总通信 401.543 MB、active SSPEQT 58.348 MB、tuple EQOTE 0.144 秒、Maximum RSS 842,992 KB，union 为正确的 2,096,452。它和 open-to-P2 的 `psu` 成本基本一致，说明 root re-randomization 没有引入异常瓶颈。
+`psu_eqote` 的 `2^20` canonical-share 路径也完整通过：sender 29.916 秒、receiver 30.385 秒、总通信 390.978 MB、Step 2 receiver 28.921 秒、active SSPEQT 47.783 MB、tuple EQOTE 0.161 秒、Maximum RSS 611,264 KB，union 为正确的 2,096,452。它和 open-to-P2 的 `psu` 成本接近，说明 root re-randomization 没有形成额外热点。
 
-需要避免错误比较：早先约 28.8 秒的恶意命令数字用的是 raw APRR24 + 普通半诚实 GMW。当前约 37.6 秒包含 one-sided authenticated PEQT 的真实 choice binding、full-block TMMO 和逐层 MAC 工作，但完整协议仍因 checked APRR24 未接入而标为 prototype。
+需要避免错误比较：更早约 28.8 秒的“恶意”数字用的是 raw APRR24 + 普通半诚实 GMW。当前约 30.3 秒包含 one-sided authenticated PEQT/SSPEQT 的真实 choice binding、full-block TMMO、output re-authentication 和逐层 MAC 工作；但完整协议仍因 checked APRR24 correlations 未接入而标为 prototype。
 
 ### 8.4 当前瓶颈，按 `2^20` 实测排序
 
 | 路径 | 第一瓶颈 | 证据 | 第二瓶颈 | 非瓶颈 |
 | --- | --- | --- | --- | --- |
-| `sh_psu` | raw APRR24 + OKVS + semi-honest PEQT 的组合 Step 2 | receiver Step 2 为 8.057 s，占协议时间 96.7%；其中 raw SSOPRF 通信 256.048 MB，占总通信 74.1% | semi-honest PEQT 通信 32.886 MB | value-only EQOTE 约 0.126 s |
-| `psu` prototype | one-sided active PEQT 的 COT expansion、TMMO 和 MAC aggregation | active 与 semi-honest 的 Step 2 时间差约 28.04 s；PEQT 通信 58.223 MB | raw SSOPRF 仍占 256.048 MB，是通信最大项 | outer OPRF 0.884 s；final tuple OTE 0.148 s |
+| `sh_psu` | raw APRR24 + OKVS + semi-honest PEQT 的组合 Step 2 | receiver Step 2 为 8.061 s，占协议时间 96.5%；其中 raw SSOPRF 通信 256.048 MB，占总通信 74.1% | semi-honest PEQT 通信 32.886 MB | value-only EQOTE 0.129 s |
+| `psu` prototype | one-sided active PEQT 的 Stationary COT expansion/PPRF、TMMO 和 MAC aggregation | active 与 semi-honest 的 Step 2 时间差约 20.72 s；PEQT 通信 47.657 MB | raw SSOPRF 仍占 256.048 MB，是通信最大项 | outer OPRF 0.859 s；final tuple OTE 0.151 s |
 
-通信最大项不等于 CPU 最大项：active 路径里 raw SSOPRF 仍传 256.048 MB，但新增时间主要来自 authenticated equality；final OTE 已经只有约 0.15 秒，不值得优先重写。`checked_aprr24/` 的新基础件目前没有进入 `psu`/`sh_psu` 调用链，因此不会解释这两组时间，也没有把半诚实分支拖慢。
+通信最大项不等于 CPU 最大项：active 路径里 raw SSOPRF 仍传 256.048 MB，但相对半诚实新增的时间主要来自 authenticated equality；final OTE 已经只有约 0.15 秒，不值得优先重写。`checked_aprr24/` 的新基础件目前没有进入 `psu`/`sh_psu` 调用链，因此不会解释这两组时间，也没有把半诚实分支拖慢。
+
+当前内存第一瓶颈也不再是 OKVS payload copy。删除 payload/encoding 临时副本后，`psu` 峰值仍为约 667 MiB，说明峰值主要来自每个 active batch 的 Stationary PPRF/COT workspace、libOTe 持有的 `mA/mB` 以及协议仍在生命周期内的输入/tag/share 向量。把 batch 从 `2^14` 降到 `2^13` 已经以约 0.51 秒代价换回约 52 MB；继续压到 600 MB 以下需要缩小或流式化 Silent expansion workspace，而不是再复制/重写 OKVS。
 
 ## 9. checked APRR24 的精确现状
 
@@ -661,10 +676,10 @@ checked F82t VOLE/FCom persistent smoke passed
 
 | 场景 | 规模 | 结果 |
 | --- | ---: | --- |
-| `sh_psu`, Tungsten | `2^20` | 正确 union 2,096,452，8.335 s receiver，345.438 MB，570,628 KB max RSS |
-| `psu`, active GMW, Tungsten, batch `2^14` | `2^20` | 正确 union 2,096,452，37.592 s receiver，401.418 MB，841,764 KB max RSS |
-| `psu_eqote`, active GMW, Tungsten, batch `2^14` | `2^20` | 正确 union 2,096,452，37.624 s receiver，401.543 MB，842,992 KB max RSS |
-| `psu`, active GMW, Tungsten, batch `2^15` | `2^20` | 正确 union 2,096,452，38.995 s receiver，395.680 MB，1,272,008 KB max RSS；不选为默认 |
+| `sh_psu`, Tungsten | `2^20` | 正确 union 2,096,452，8.351 s receiver，345.438 MB，576,960 KB max RSS |
+| `psu`, active GMW, Tungsten, batch `2^13` | `2^20` | 正确 union 2,096,452，30.247 s receiver，390.852 MB，683,016 KB max RSS |
+| `psu_eqote`, active GMW, Tungsten, batch `2^13` | `2^20` | 正确 union 2,096,452，30.385 s receiver，390.978 MB，611,264 KB max RSS |
+| `psu`, active GMW, Tungsten, batch `2^14` | `2^20` | 正确 union 2,096,452，约 29.74 s receiver，390.125 MB，735,216 KB max RSS；速度优先可选 |
 | `psu_eqote`, active GMW | `2^16` | 正确 union 130,372，2.264 s receiver |
 | `psu_eqote`, persistent active GMW, forced multi-batch | `2^10` | 正确 union 1,348；验证同一 lane 连续 batch |
 | `psu`, active root opening | `2^10` | 正确 union 1,348 |
@@ -694,9 +709,9 @@ git diff --check
 
 ### P1：active GMW 剩余瓶颈
 
-persistent lane、同一 `Delta`、SoftSpoken state reuse、wire view、融合 MAC 和 `2^14/2^15` 实测已经完成。当前 active `2^20` 的主要 CPU 成本仍是约 1.92 亿个 malicious Stationary COT 的扩展/布局，以及约 1.28 亿次 GF(2^128) MAC 乘法。还能继续做但未在本轮扩大 diff 的项是：
+persistent lane、同一 `Delta`、真实 Stationary PPRF/base-correlation reuse、flat material arena、wire view、128-item transpose、融合 MAC 和 `2^13/2^14` 实测已经完成。当前 active `2^20` 的主要 CPU 成本仍是约 1.92 亿个 malicious Stationary COT 的扩展/PPRF/TMMO，以及逐层 GF(2^128) MAC 聚合。还能继续做但未在本轮扩大 diff 的项是：
 
-- 让 Silent COT 输出直接作为 flat `AuthStore` move 进 material arena，继续删除 `mA/mB` 分区复制；
+- 将 P2 output-mask share 和仍需物化的 flat choice bits进一步直接消费，减少 `material.share` 的剩余写入；
 - 把 packed send/recv buffer 变成 lane-owned scratch，减少每层分配；
 - 评估 output correction 与下一层 eta opening 的安全顺序合并；
 - 增加 preprocessing / TMMO / MAC kernel 的独立计时器，而不是只看整个 PEQT 阶段。
@@ -707,7 +722,7 @@ persistent lane、同一 `Delta`、SoftSpoken state reuse、wire view、融合 M
 - AVX2 core 和 AVX-512 BandOKVS target 分离；
 - CPU feature 检查扩展到实际使用的 F/BW/VL/DQ；
 - 修复重复 symbol 后删除 `--allow-multiple-definition`；
-- 减少 `uint128_t <-> block` 和 PEQT matrix copy。
+- `uint128_t <-> block` 的 SSOPRF API 边界仍有整向量 copy；active PEQT 的输入 matrix copy 已用 `transpose128` 直接 bit-slice 消除。
 
 ## 12. 当前可使用命令
 

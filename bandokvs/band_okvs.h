@@ -10,6 +10,8 @@
 #include <cassert>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -109,7 +111,7 @@ inline uint<6> CreateBand(oc::span<oc::block> blocks, __uint128_t high_mask) {
 
 template <typename T>
 inline void GenBands(int n, const oc::block* keys, int okvs_length,
-                     int band_length, Band<T>* out) {
+                     int band_length, oc::block hash_seed, Band<T>* out) {
   int num_blocks = (band_length + 127) / 128;
   std::vector<oc::block> expanded_keys(num_blocks);
   std::vector<oc::block> blocks(num_blocks);
@@ -124,7 +126,7 @@ inline void GenBands(int n, const oc::block* keys, int okvs_length,
           : (static_cast<__uint128_t>(1) << (band_length % 128)) - 1;
   uint32_t divisor = okvs_length - band_length + 1;
 
-  oc::AES aes(oc::ZeroBlock);
+  oc::AES aes(hash_seed);
 #pragma GCC unroll 8
   for (int i = 0; i < n; ++i) {
     oc::block block = aes.hashBlock(keys[i]);
@@ -144,6 +146,7 @@ inline void GenBands(int n, const oc::block* keys, int okvs_length,
 template <typename T, typename V>
 inline void GenBandsAndValues(int n, const oc::block* keys, const V* values,
                               int okvs_length, int band_length,
+                              oc::block hash_seed,
                               BandAndValue<T, V>* out) {
   int num_blocks = (band_length + 127) / 128;
   std::vector<oc::block> expanded_keys(num_blocks);
@@ -158,7 +161,7 @@ inline void GenBandsAndValues(int n, const oc::block* keys, const V* values,
           ? static_cast<__uint128_t>(-1)
           : (static_cast<__uint128_t>(1) << (band_length % 128)) - 1;
   uint32_t divisor = okvs_length - band_length + 1;
-  oc::AES aes(oc::ZeroBlock);
+  oc::AES aes(hash_seed);
 #pragma GCC unroll 16
   for (int i = 0; i < n; ++i) {
     oc::block block = aes.hashBlock(keys[i]);
@@ -249,15 +252,21 @@ class BandOkvs {
       T raw_band = bands[i].RawBand();
       V value = bands[i].RawValue();
 
-      while (reduced_matrix[offset] != 0) {
+      while (raw_band != 0 && reduced_matrix[offset] != 0) {
         raw_band ^= reduced_matrix[offset];
         value ^= reduced_values[offset];
-        while ((raw_band & 1) == 0) {
+        while (raw_band != 0 && (raw_band & 1) == 0) {
           raw_band >>= 1;
           ++offset;
         }
       }
       if (raw_band == 0) {
+        // A zero row is harmless only when the corresponding right-hand side
+        // also reduces to zero. Otherwise this seed produced an inconsistent
+        // system and the caller must retry with a fresh public layout seed.
+        if (value != V{}) {
+          return false;
+        }
         continue;
       }
       reduced_matrix[offset] = raw_band;
@@ -312,25 +321,32 @@ class BandOkvs {
     const int n = num_eqns_;
     {
       ScopedTimer stage("Encode::PRNGInit");
-      oc::PRNG prng(prng_seed_);
+      constexpr uint64_t kFreeVariableDomain = 0x4652454556415253ULL;
+      oc::PRNG prng(prng_seed_ ^ oc::block(0, kFreeVariableDomain));
       prng.get(out, num_vars_);
     }
-    BandAndValue<T, V>* bands =
-        (BandAndValue<T, V>*)malloc(n * sizeof(BandAndValue<T, V>));
+    auto* raw_bands = static_cast<BandAndValue<T, V>*>(
+        std::malloc(static_cast<size_t>(n) * sizeof(BandAndValue<T, V>)));
+    if (raw_bands == nullptr) {
+      throw std::bad_alloc();
+    }
+    std::unique_ptr<BandAndValue<T, V>, decltype(&std::free)> bands(
+        raw_bands, &std::free);
     {
       ScopedTimer stage("Encode::GenBandsAndValues");
-      GenBandsAndValues<T, V>(n, keys, values, num_vars_, band_length_, bands);
+      GenBandsAndValues<T, V>(n, keys, values, num_vars_, band_length_,
+                              prng_seed_, bands.get());
     }
     {
       ScopedTimer stage("Encode::Sort");
-      boost::sort::spreadsort::integer_sort(bands, bands + n, rightshift(),
-                                            lessthan());
+      boost::sort::spreadsort::integer_sort(
+          bands.get(), bands.get() + n, rightshift(), lessthan());
     }
 
     bool encoded = false;
     {
       ScopedTimer stage("Encode::Core");
-      encoded = EncodeHelper<T, V>(bands, out);
+      encoded = EncodeHelper<T, V>(bands.get(), out);
     }
     DebugLog(std::string("Encode finished: encoded=") +
              (encoded ? "true" : "false"));
@@ -356,19 +372,25 @@ class BandOkvs {
              ", m=" + std::to_string(num_vars_) +
              ", band_length=" + std::to_string(band_length_));
     int n = num_eqns_;
-    Band<T>* bands = (Band<T>*)malloc(n * sizeof(Band<T>));
+    auto* raw_bands = static_cast<Band<T>*>(
+        std::malloc(static_cast<size_t>(n) * sizeof(Band<T>)));
+    if (raw_bands == nullptr) {
+      throw std::bad_alloc();
+    }
+    std::unique_ptr<Band<T>, decltype(&std::free)> bands(raw_bands,
+                                                         &std::free);
     {
       ScopedTimer stage("Decode::GenBands");
-      GenBands<T>(n, keys, num_vars_, band_length_, bands);
+      GenBands<T>(n, keys, num_vars_, band_length_, prng_seed_, bands.get());
     }
     {
       ScopedTimer stage("Decode::Sort");
-      boost::sort::spreadsort::integer_sort(bands, bands + n, rightshift(),
-                                            lessthan());
+      boost::sort::spreadsort::integer_sort(
+          bands.get(), bands.get() + n, rightshift(), lessthan());
     }
     {
       ScopedTimer stage("Decode::Apply");
-      DecodeHelper(bands, okvs, out);
+      DecodeHelper(bands.get(), okvs, out);
     }
     DebugLog("Decode finished");
   }

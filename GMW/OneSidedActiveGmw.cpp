@@ -9,6 +9,7 @@
 #include "coproto/coproto.h"
 #include "cryptoTools/Common/Aligned.h"
 #include "cryptoTools/Common/BitVector.h"
+#include "cryptoTools/Common/Matrix.h"
 #include "cryptoTools/Crypto/PRNG.h"
 #include "examples/onemalpsu/debug_logging.h"
 #include "examples/onemalpsu/silent_code.h"
@@ -95,44 +96,52 @@ bool GetShare(const AuthView& view, size_t index) {
   return GetBit(*view.share, view.share_offset + index);
 }
 
+std::vector<uint8_t> PackShares(const AuthView& view) {
+  std::vector<uint8_t> out(BitBytes(view.size()), 0);
+  if ((view.share_offset & 7U) == 0U) {
+    if (!out.empty()) {
+      std::memcpy(out.data(), view.share->data() + view.share_offset / 8,
+                  out.size());
+      if ((view.size() & 7U) != 0U) {
+        out.back() &= static_cast<uint8_t>((1U << (view.size() & 7U)) - 1U);
+      }
+    }
+    return out;
+  }
+  for (size_t i = 0; i < view.size(); ++i) {
+    out[i >> 3] |= static_cast<uint8_t>(GetShare(view, i)) << (i & 7U);
+  }
+  return out;
+}
+
 AuthView View(const AuthVector& source, size_t offset, size_t size) {
   YACL_ENFORCE(offset + size <= source.size(), "active GMW view overflow");
   return AuthView{&source.share, offset, source.auth.data() + offset, size};
 }
 
-struct GateBatch {
+AuthView View(const AuthView& source, size_t offset, size_t size) {
+  YACL_ENFORCE(offset + size <= source.size(),
+               "active GMW nested view overflow");
+  return AuthView{source.share, source.share_offset + offset,
+                  source.auth + offset, size};
+}
+
+struct GateBatchView {
   // Random physical choices for the two cross-term OTs and a fresh
   // authenticated mask used to commit the resulting P1 output share.
-  AuthVector choice_x;
-  AuthVector choice_y;
-  AuthVector output_mask;
+  AuthView choice_x;
+  AuthView choice_y;
+  AuthView output_mask;
 
   size_t size() const { return choice_x.size(); }
 };
-
-AuthVector Materialize(const AuthView& source) {
-  AuthVector output;
-  output.share.resize(source.size());
-  output.auth.resize(source.size());
-  for (size_t i = 0; i < source.size(); ++i) {
-    SetBit(output.share, i, GetShare(source, i));
-    output.auth[i] = source.auth[i];
-  }
-  return output;
-}
 
 void Resize(AuthVector& vector, size_t size) {
   vector.share.resize(size);
   vector.auth.resize(size);
 }
 
-void Resize(GateBatch& gates, size_t size) {
-  Resize(gates.choice_x, size);
-  Resize(gates.choice_y, size);
-  Resize(gates.output_mask, size);
-}
-
-block AggregateTagsOnly(const std::vector<block>& tags, block seed) {
+block AggregateTagsOnly(oc::span<const block> tags, block seed) {
   oc::PRNG prng(seed);
   std::array<block, 1024> coefficients;
   std::array<block, 4> accumulators{oc::ZeroBlock, oc::ZeroBlock,
@@ -159,7 +168,7 @@ block AggregateTagsOnly(const std::vector<block>& tags, block seed) {
 }
 
 std::pair<block, block> AggregateKeysAndSelected(
-    const BitVector& values, const std::vector<block>& keys, block seed) {
+    const BitVector& values, oc::span<const block> keys, block seed) {
   YACL_ENFORCE(values.size() == keys.size(),
                "active GMW aggregate size mismatch");
   oc::PRNG prng(seed);
@@ -199,7 +208,7 @@ std::pair<block, block> AggregateKeysAndSelected(
 }
 
 block AggregateChoiceDifferenceTags(
-    const std::vector<AuthView>& current, const GateBatch& gates,
+    const std::vector<AuthView>& current, const GateBatchView& gates,
     size_t gate_offset, size_t pair_count, size_t items, block seed) {
   oc::PRNG prng(seed);
   std::array<block, 1024> coefficients;
@@ -231,7 +240,7 @@ block AggregateChoiceDifferenceTags(
 
 std::pair<block, block> AggregateChoiceDifferenceKeysAndSelected(
     const BitVector& eta, const std::vector<AuthView>& current,
-    const GateBatch& gates, size_t gate_offset, size_t pair_count,
+    const GateBatchView& gates, size_t gate_offset, size_t pair_count,
     size_t items, block seed) {
   const size_t flat_count = 2 * pair_count * items;
   YACL_ENFORCE(eta.size() == flat_count,
@@ -273,21 +282,20 @@ std::pair<block, block> AggregateChoiceDifferenceKeysAndSelected(
 // Authenticated opening of P1's share. P1 fixes and sends all opening shares
 // before P2 supplies the random batch-check challenge. If reveal_to_p1 is
 // false, only P2 learns the reconstructed value (used for the PEQT root).
-BitVector OpenToP2(int rank, const AuthVector& local, const block& delta,
+BitVector OpenToP2(int rank, const AuthView& local, const block& delta,
                    const BitVector& p2_share, bool reveal_to_p1,
                    coproto::Socket& socket) {
-  YACL_ENFORCE(local.share.size() == local.auth.size(),
-               "active GMW opening size mismatch");
   YACL_ENFORCE(rank == 0 || p2_share.size() == local.size(),
                "active GMW P2 opening-share size mismatch");
 
   if (rank == 0) {
-    const auto packed = PackBits(local.share);
+    const auto packed = PackShares(local);
     SendBytes(socket, packed.data(), packed.size());
 
     block challenge;
     coproto::sync_wait(socket.recv(challenge));
-    const block aggregate = AggregateTagsOnly(local.auth, challenge);
+    const block aggregate = AggregateTagsOnly(
+        oc::span<const block>(local.auth, local.size()), challenge);
     coproto::sync_wait(socket.send(aggregate));
 
     if (!reveal_to_p1) {
@@ -295,7 +303,9 @@ BitVector OpenToP2(int rank, const AuthVector& local, const block& delta,
     }
     const auto peer_bytes = RecvBytes(socket, BitBytes(local.size()));
     BitVector opened = UnpackBits(peer_bytes, local.size());
-    opened ^= local.share;
+    for (size_t i = 0; i < local.size(); ++i) {
+      SetBit(opened, i, GetBit(opened, i) ^ GetShare(local, i));
+    }
     return opened;
   }
 
@@ -307,7 +317,9 @@ BitVector OpenToP2(int rank, const AuthVector& local, const block& delta,
   block supplied;
   coproto::sync_wait(socket.recv(supplied));
   const auto [key_aggregate, selected] =
-      AggregateKeysAndSelected(p1_share, local.auth, challenge);
+      AggregateKeysAndSelected(
+          p1_share, oc::span<const block>(local.auth, local.size()),
+          challenge);
   const block expected = key_aggregate ^ delta.gf128Mul(selected);
   YACL_ENFORCE(supplied == expected,
                "one-sided authenticated GMW MAC verification failed");
@@ -322,7 +334,8 @@ BitVector OpenToP2(int rank, const AuthVector& local, const block& delta,
 }
 
 BitVector OpenChoiceDifferencesToP2(
-    int rank, const std::vector<AuthView>& current, const GateBatch& gates,
+    int rank, const std::vector<AuthView>& current,
+    const GateBatchView& gates,
     size_t gate_offset, size_t pair_count, size_t items, const block& delta,
     coproto::Socket& socket) {
   const size_t gate_count = pair_count * items;
@@ -336,10 +349,10 @@ BitVector OpenChoiceDifferencesToP2(
         const size_t material_gate = gate_offset + gate;
         SetBit(eta, 2 * gate,
                GetShare(x, item) ^
-                   GetBit(gates.choice_x.share, material_gate));
+                   GetShare(gates.choice_x, material_gate));
         SetBit(eta, 2 * gate + 1,
                GetShare(y, item) ^
-                   GetBit(gates.choice_y.share, material_gate));
+                   GetShare(gates.choice_y, material_gate));
       }
     }
     const auto packed = PackBits(eta);
@@ -368,10 +381,34 @@ BitVector OpenChoiceDifferencesToP2(
 }
 
 struct AuthMaterial {
-  AuthVector input_masks;
-  AuthVector output_masks;
-  GateBatch gates;
+  BitVector share;
+  // The authentication blocks stay in the persistent Silent-COT object.
+  // Keeping a view here avoids both a multi-million-block copy and forcing
+  // the next batch to allocate a fresh mA/mB buffer.
+  oc::span<const block> auth;
+  size_t input_bits = 0;
+  size_t output_bits = 0;
+  size_t gate_count = 0;
   block delta = oc::ZeroBlock;
+
+  AuthView Range(size_t offset, size_t count) const {
+    YACL_ENFORCE(offset + count <= share.size() &&
+                     offset + count <= auth.size(),
+                 "active GMW material range overflow");
+    return AuthView{&share, offset, auth.data() + offset, count};
+  }
+
+  AuthView InputMasks() const { return Range(0, input_bits); }
+
+  AuthView OutputMasks() const { return Range(input_bits, output_bits); }
+
+  GateBatchView Gates() const {
+    const size_t mask_bits = input_bits + output_bits;
+    return GateBatchView{
+        Range(mask_bits, gate_count),
+        Range(mask_bits + gate_count, gate_count),
+        Range(mask_bits + 2 * gate_count, gate_count)};
+  }
 };
 
 struct ActiveCotSessionState {
@@ -400,6 +437,7 @@ struct ActiveCotSessionState {
   oc::PRNG prng;
   block session_id = oc::ZeroBlock;
   block delta = oc::ZeroBlock;
+  size_t configured_cot_count = 0;
   oc::SilentOtExtReceiver receiver;
   oc::SilentOtExtSender sender;
 };
@@ -459,93 +497,114 @@ AuthMaterial GenerateAuthenticatedMaterial(ActiveCotSessionState& state,
   const size_t mask_bits = input_bits + output_bits;
   const size_t total = mask_bits + 3 * gate_count;
   AuthMaterial material;
-  material.input_masks.share.resize(input_bits);
-  material.input_masks.auth.resize(input_bits);
-  material.output_masks.share.resize(output_bits);
-  material.output_masks.auth.resize(output_bits);
-  Resize(material.gates, gate_count);
+  material.input_bits = input_bits;
+  material.output_bits = output_bits;
+  material.gate_count = gate_count;
+  material.share.resize(total);
 
   if (rank == 0) {
     auto& receiver = state.receiver;
-    receiver.configure(total, 2, state.num_threads,
-                       oc::SilentSecType::Malicious,
-                       oc::SdNoiseDistribution::Stationary,
-                       SilentCompressionCode());
+    if (state.configured_cot_count != total) {
+      receiver.configure(total, 2, state.num_threads,
+                         oc::SilentSecType::Malicious,
+                         oc::SdNoiseDistribution::Stationary,
+                         SilentCompressionCode());
+      state.configured_cot_count = total;
+    }
     coproto::sync_wait(receiver.silentReceiveInplace(
         total, state.prng, state.socket, oc::ChoiceBitPacking::False));
 
-    for (size_t i = 0; i < input_bits; ++i) {
-      SetBit(material.input_masks.share, i, receiver.mC[i] != 0);
-      material.input_masks.auth[i] = receiver.mA[i];
+    YACL_ENFORCE(receiver.mA.size() == total && receiver.mC.size() == total,
+                 "active GMW Silent COT output size mismatch");
+    material.auth =
+        oc::span<const block>(receiver.mA.data(), receiver.mA.size());
+    for (size_t i = 0; i < total; ++i) {
+      SetBit(material.share, i, receiver.mC[i] != 0);
     }
-    for (size_t i = 0; i < output_bits; ++i) {
-      SetBit(material.output_masks.share, i,
-             receiver.mC[input_bits + i] != 0);
-      material.output_masks.auth[i] = receiver.mA[input_bits + i];
-    }
-
-    for (size_t i = 0; i < gate_count; ++i) {
-      const size_t x_index = mask_bits + i;
-      const size_t y_index = mask_bits + gate_count + i;
-      const size_t z_index = mask_bits + 2 * gate_count + i;
-      SetBit(material.gates.choice_x.share, i,
-             receiver.mC[x_index] != 0);
-      SetBit(material.gates.choice_y.share, i,
-             receiver.mC[y_index] != 0);
-      SetBit(material.gates.output_mask.share, i,
-             receiver.mC[z_index] != 0);
-      material.gates.choice_x.auth[i] = receiver.mA[x_index];
-      material.gates.choice_y.auth[i] = receiver.mA[y_index];
-      material.gates.output_mask.auth[i] = receiver.mA[z_index];
-    }
+    receiver.mC.clear();
     return material;
   }
 
   auto& sender = state.sender;
   material.delta = state.delta;
-  sender.configure(total, 2, state.num_threads,
-                   oc::SilentSecType::Malicious,
-                   oc::SdNoiseDistribution::Stationary,
-                   SilentCompressionCode());
+  if (state.configured_cot_count != total) {
+    sender.configure(total, 2, state.num_threads,
+                     oc::SilentSecType::Malicious,
+                     oc::SdNoiseDistribution::Stationary,
+                     SilentCompressionCode());
+    state.configured_cot_count = total;
+  }
   coproto::sync_wait(
       sender.silentSendInplace(material.delta, total, state.prng,
                                state.socket));
-
-  for (size_t i = 0; i < input_bits; ++i) {
-    material.input_masks.auth[i] = sender.mB[i];
-  }
+  YACL_ENFORCE(sender.mB.size() == total,
+               "active GMW Silent COT sender output size mismatch");
+  material.auth = oc::span<const block>(sender.mB.data(), sender.mB.size());
   for (size_t i = 0; i < output_bits; ++i) {
     // P2's independent share makes the final SSPEQT re-randomization mask
     // unknown to both parties while only P1's share needs authentication.
-    SetBit(material.output_masks.share, i, state.prng.getBit());
-    material.output_masks.auth[i] = sender.mB[input_bits + i];
-  }
-  for (size_t i = 0; i < gate_count; ++i) {
-    const size_t x_index = mask_bits + i;
-    const size_t y_index = mask_bits + gate_count + i;
-    const size_t z_index = mask_bits + 2 * gate_count + i;
-    material.gates.choice_x.auth[i] = sender.mB[x_index];
-    material.gates.choice_y.auth[i] = sender.mB[y_index];
-    material.gates.output_mask.auth[i] = sender.mB[z_index];
+    SetBit(material.share, input_bits + i, state.prng.getBit());
   }
   return material;
 }
 
-AuthVector MakeInputWires(int rank, const uint128_t* input, size_t n,
-                          size_t bit_width, AuthVector masks,
-                          coproto::Socket& socket) {
+void FillBitSlicedXor(BitVector& output, size_t output_offset,
+                      const uint128_t* input, size_t n, size_t bit_width,
+                      const BitVector& xor_bits, size_t xor_offset,
+                      bool invert) {
+  const size_t bit_count = n * bit_width;
+  YACL_ENFORCE(output_offset + bit_count <= output.size() &&
+                   xor_offset + bit_count <= xor_bits.size(),
+               "active GMW bit-slice range overflow");
+
+  // A batch normally contains a multiple of 128 items. In that case each
+  // transposed row is one full block and can be XORed directly into the
+  // bit-major wire matrix. The scalar path handles arbitrary tail batches.
+  if (n != 0 && (n & 127U) == 0U && (output_offset & 127U) == 0U &&
+      (xor_offset & 127U) == 0U) {
+    oc::AlignedArray<block, 128> transposed;
+    for (size_t item_base = 0; item_base < n; item_base += 128) {
+      std::memcpy(transposed.data(), input + item_base,
+                  128 * sizeof(uint128_t));
+      oc::transpose128(transposed.data());
+      for (size_t bit = 0; bit < bit_width; ++bit) {
+        block combined = transposed[bit];
+        block xor_block;
+        const size_t source_bit = xor_offset + bit * n + item_base;
+        std::memcpy(&xor_block, xor_bits.data() + source_bit / 8,
+                    sizeof(block));
+        combined ^= xor_block;
+        if (invert) {
+          combined ^= block::allSame(true);
+        }
+        const size_t target_bit = output_offset + bit * n + item_base;
+        std::memcpy(output.data() + target_bit / 8, &combined,
+                    sizeof(block));
+      }
+    }
+    return;
+  }
+
+  for (size_t bit = 0; bit < bit_width; ++bit) {
+    for (size_t item = 0; item < n; ++item) {
+      const size_t flat = bit * n + item;
+      const bool value = static_cast<bool>((input[item] >> bit) & 1);
+      SetBit(output, output_offset + flat,
+             value ^ GetBit(xor_bits, xor_offset + flat) ^ invert);
+    }
+  }
+}
+
+AuthView MakeInputWires(int rank, const uint128_t* input, size_t n,
+                        size_t bit_width, AuthMaterial& material,
+                        coproto::Socket& socket) {
+  const AuthView masks = material.InputMasks();
   YACL_ENFORCE(masks.size() == n * bit_width,
                "active GMW input-mask count mismatch");
   if (rank == 0) {
     BitVector correction(masks.size());
-    for (size_t bit = 0; bit < bit_width; ++bit) {
-      for (size_t item = 0; item < n; ++item) {
-        const size_t index = bit * n + item;
-        const bool value = static_cast<bool>((input[item] >> bit) & 1);
-        SetBit(correction, index,
-               value ^ GetBit(masks.share, index));
-      }
-    }
+    FillBitSlicedXor(correction, 0, input, n, bit_width, *masks.share,
+                     masks.share_offset, false);
     const auto packed = PackBits(correction);
     SendBytes(socket, packed.data(), packed.size());
     return masks;
@@ -553,20 +612,14 @@ AuthVector MakeInputWires(int rank, const uint128_t* input, size_t n,
 
   const auto packed = RecvBytes(socket, BitBytes(masks.size()));
   const BitVector correction = UnpackBits(packed, masks.size());
-  masks.share.resize(masks.size());
-  for (size_t bit = 0; bit < bit_width; ++bit) {
-    for (size_t item = 0; item < n; ++item) {
-      const size_t index = bit * n + item;
-      const bool value = static_cast<bool>((input[item] >> bit) & 1);
-      // The public one is placed in P2's share. P1's authenticated share is
-      // unchanged, so its MAC needs no public-constant adjustment.
-      SetBit(masks.share, index, value ^ GetBit(correction, index) ^ true);
-    }
-  }
-  return masks;
+  // The public one is placed in P2's share. P1's authenticated share is
+  // unchanged, so its MAC needs no public-constant adjustment.
+  FillBitSlicedXor(material.share, masks.share_offset, input, n, bit_width,
+                   correction, 0, true);
+  return material.InputMasks();
 }
 
-std::vector<AuthView> MakeWireViews(const AuthVector& flat, size_t width,
+std::vector<AuthView> MakeWireViews(const AuthView& flat, size_t width,
                                     size_t items) {
   YACL_ENFORCE(flat.size() == width * items,
                "active GMW wire matrix size mismatch");
@@ -579,7 +632,7 @@ std::vector<AuthView> MakeWireViews(const AuthVector& flat, size_t width,
 }
 
 AuthVector AndLayer(int rank, const std::vector<AuthView>& current,
-                    size_t pair_count, const GateBatch& gates,
+                    size_t pair_count, const GateBatchView& gates,
                     size_t gate_offset, const block& delta,
                     const block& session_id, coproto::Socket& socket) {
   const size_t items = current.front().size();
@@ -658,7 +711,7 @@ AuthVector AndLayer(int rank, const std::vector<AuthView>& current,
         [&](size_t gate) { return gates.choice_x.auth[gate_offset + gate]; },
         [&](size_t gate) {
           return static_cast<uint8_t>(
-              GetBit(gates.choice_x.share, gate_offset + gate));
+              GetShare(gates.choice_x, gate_offset + gate));
         },
         [&](size_t gate, bool pad_x) { SetBit(selected_x, gate, pad_x); });
     BitVector selected_y(gate_count);
@@ -667,7 +720,7 @@ AuthVector AndLayer(int rank, const std::vector<AuthView>& current,
         [&](size_t gate) { return gates.choice_y.auth[gate_offset + gate]; },
         [&](size_t gate) {
           return static_cast<uint8_t>(
-              GetBit(gates.choice_y.share, gate_offset + gate));
+              GetShare(gates.choice_y, gate_offset + gate));
         },
         [&](size_t gate, bool pad_y) { SetBit(selected_y, gate, pad_y); });
     for (size_t pair = 0; pair < pair_count; ++pair) {
@@ -676,8 +729,8 @@ AuthVector AndLayer(int rank, const std::vector<AuthView>& current,
       for (size_t item = 0; item < items; ++item) {
         const size_t gate = pair * items + item;
         const size_t global_gate = gate_offset + gate;
-        const bool rho_x = GetBit(gates.choice_x.share, global_gate);
-        const bool rho_y = GetBit(gates.choice_y.share, global_gate);
+        const bool rho_x = GetShare(gates.choice_x, global_gate);
+        const bool rho_y = GetShare(gates.choice_y, global_gate);
         const bool pad_x = GetBit(selected_x, gate);
         const bool pad_y = GetBit(selected_y, gate);
         const bool cross_x =
@@ -689,7 +742,7 @@ AuthVector AndLayer(int rank, const std::vector<AuthView>& current,
         SetBit(output.share, gate, share);
         output.auth[gate] = gates.output_mask.auth[global_gate];
         SetBit(output_correction, gate,
-               share ^ GetBit(gates.output_mask.share, global_gate));
+               share ^ GetShare(gates.output_mask, global_gate));
       }
     }
     const auto packed = PackBits(output_correction);
@@ -727,7 +780,7 @@ std::vector<uint8_t> BitsToBytes(const BitVector& bits) {
 }
 
 std::vector<uint8_t> RerandomizeSharedOutput(
-    int rank, const AuthVector& root, const AuthVector& mask,
+    int rank, const AuthView& root, const AuthView& mask,
     const block& delta, coproto::Socket& socket) {
   YACL_ENFORCE(root.size() == mask.size(),
                "active GMW output-mask size mismatch");
@@ -736,15 +789,19 @@ std::vector<uint8_t> RerandomizeSharedOutput(
   BitVector p2_difference(root.size());
   for (size_t i = 0; i < root.size(); ++i) {
     SetBit(difference.share, i,
-           GetBit(root.share, i) ^ GetBit(mask.share, i));
+           GetShare(root, i) ^ GetShare(mask, i));
     difference.auth[i] = root.auth[i] ^ mask.auth[i];
     if (rank == 1) {
       SetBit(p2_difference, i, GetBit(difference.share, i));
     }
   }
-  const BitVector opened = OpenToP2(rank, difference, delta, p2_difference,
-                                    true, socket);
-  BitVector output = mask.share;
+  const BitVector opened =
+      OpenToP2(rank, View(difference, 0, difference.size()), delta,
+               p2_difference, true, socket);
+  BitVector output(mask.size());
+  for (size_t i = 0; i < mask.size(); ++i) {
+    SetBit(output, i, GetShare(mask, i));
+  }
   if (rank == 1) {
     output ^= opened;
   }
@@ -783,16 +840,17 @@ EqualityResult RunEqualityWithState(ActiveCotSessionState& state,
   const block batch_session_id =
       state.session_id ^ block(batch_id, kActiveGmwBatchDomain);
 
-  AuthVector current_storage =
-      MakeInputWires(rank, local_input, items, bit_width,
-                     std::move(material.input_masks), socket);
-  auto current = MakeWireViews(current_storage, bit_width, items);
+  const GateBatchView gates = material.Gates();
+  const AuthView input_flat =
+      MakeInputWires(rank, local_input, items, bit_width, material, socket);
+  auto current = MakeWireViews(input_flat, bit_width, items);
+  AuthVector current_storage;
 
   size_t gate_offset = 0;
   size_t layer = 0;
   while (current.size() > 1) {
     const size_t pair_count = current.size() / 2;
-    AuthVector products = AndLayer(rank, current, pair_count, material.gates,
+    AuthVector products = AndLayer(rank, current, pair_count, gates,
                                    gate_offset, material.delta,
                                    batch_session_id, socket);
     gate_offset += pair_count * items;
@@ -808,7 +866,8 @@ EqualityResult RunEqualityWithState(ActiveCotSessionState& state,
       }
     }
     current_storage = std::move(products);
-    current = MakeWireViews(current_storage, next_wire_count, items);
+    current = MakeWireViews(View(current_storage, 0, current_storage.size()),
+                            next_wire_count, items);
     ++layer;
     debug::LogKv("active_gmw",
                  trace_label + " online_layer=" + std::to_string(layer) +
@@ -817,18 +876,21 @@ EqualityResult RunEqualityWithState(ActiveCotSessionState& state,
   }
   YACL_ENFORCE(gate_offset == required_gates,
                "active GMW did not consume the expected gates");
-  AuthVector root = Materialize(current.front());
+  const AuthView root = current.front();
 
   EqualityResult result;
   if (output_mode == EqualityOutputMode::kXorShared) {
     result.bits = RerandomizeSharedOutput(
-        rank, root, material.output_masks, material.delta, socket);
+        rank, root, material.OutputMasks(), material.delta, socket);
     return result;
   }
 
   BitVector p2_share;
   if (rank == 1) {
-    p2_share = root.share;
+    p2_share.resize(root.size());
+    for (size_t i = 0; i < root.size(); ++i) {
+      SetBit(p2_share, i, GetShare(root, i));
+    }
   }
   const BitVector opened = OpenToP2(rank, root, material.delta,
                                     p2_share, false, socket);

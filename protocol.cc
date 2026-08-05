@@ -28,6 +28,7 @@
 #include "examples/onemalpsu/ote.h"
 #include "examples/onemalpsu/peqt.h"
 #include "examples/onemalpsu/ssoprf.h"
+#include "yacl/base/buffer.h"
 #include "yacl/base/byte_container_view.h"
 #include "yacl/base/exception.h"
 #include "yacl/crypto/rand/rand.h"
@@ -209,13 +210,13 @@ BandOkvsState MakeBandOkvs(size_t n, uint128_t public_seed) {
 void DebugBandOkvsSelfCheck(BandOkvsState& state,
                             const std::vector<uint128_t>& keys,
                             const std::vector<uint128_t>& values,
-                            const std::vector<uint128_t>& encoded) {
+                            const uint128_t* encoded) {
   if (!BandOkvsDebugEnabled()) {
     return;
   }
   std::vector<uint128_t> decoded(keys.size(), 0);
   state.okvs.Decode(reinterpret_cast<const oc::block*>(keys.data()),
-                    reinterpret_cast<const oc::block*>(encoded.data()),
+                    reinterpret_cast<const oc::block*>(encoded),
                     reinterpret_cast<oc::block*>(decoded.data()));
 
   size_t mismatch_count = 0;
@@ -539,60 +540,55 @@ LocalMembershipShareState RunLinearSsmqrpmtSenderCore(
                                      options.okvs_backend};
   }
 
-  ProtocolDebugLog(ctx, "protocol", "sender wait okvs payload");
-  auto pbuf = ctx->Recv(ctx->PrevRank(), "onemalpsu_okvs");
-  ProtocolDebugLog(ctx, "protocol",
-                   "sender recv okvs payload bytes=" +
-                       std::to_string(pbuf.size()));
-  YACL_ENFORCE(static_cast<size_t>(pbuf.size()) >= sizeof(uint128_t),
-               "OKVS payload is missing its public session seed");
-  uint128_t okvs_seed = 0;
-  std::memcpy(&okvs_seed, pbuf.data(), sizeof(okvs_seed));
   std::vector<uint128_t> decoded(sender_set.size(), 0);
-  if (options.okvs_backend == OkvsBackend::kBaxos) {
-    auto baxos = MakeBaxos(receiver_size, okvs_seed, options.party_threads);
-    ProtocolDebugLog(ctx, "protocol", "sender baxos decode start");
-    std::vector<uint128_t> p(baxos.size(), 0);
-    YACL_ENFORCE(static_cast<size_t>(pbuf.size()) ==
-                     (p.size() + 1) * sizeof(uint128_t),
-                 "OKVS payload size mismatch");
-    std::memcpy(p.data(),
-                reinterpret_cast<const uint8_t*>(pbuf.data()) +
-                    sizeof(uint128_t),
-                p.size() * sizeof(uint128_t));
-    baxos.Decode(absl::MakeSpan(sender_set), absl::MakeSpan(decoded),
-                 absl::MakeSpan(p));
-    ProtocolDebugLog(ctx, "protocol", "sender baxos decode done");
-  } else {
-    auto bandokvs = MakeBandOkvs(receiver_size, okvs_seed);
-    YACL_ENFORCE(CpuSupportsAvx512F(),
-                 "bandokvs backend requires AVX-512F support on this machine");
-    {
-      std::ostringstream oss;
-      oss << "sender init sender_size=" << sender_set.size()
-          << ", receiver_size=" << receiver_size
-          << ", party_threads=" << options.party_threads
-          << ", peqt_bits=" << peqt_width_bits
-          << ", num_items=" << bandokvs.num_items
-          << ", num_vars=" << bandokvs.num_vars
-          << ", size=" << bandokvs.okvs.Size()
-          << ", band_length=" << bandokvs.band_length;
-      BandOkvsDebugLog(oss.str());
+  ProtocolDebugLog(ctx, "protocol", "sender wait okvs payload");
+  {
+    auto pbuf = ctx->Recv(ctx->PrevRank(), "onemalpsu_okvs");
+    ProtocolDebugLog(ctx, "protocol",
+                     "sender recv okvs payload bytes=" +
+                         std::to_string(pbuf.size()));
+    YACL_ENFORCE(static_cast<size_t>(pbuf.size()) >= sizeof(uint128_t),
+                 "OKVS payload is missing its public session seed");
+    auto* payload = pbuf.data<uint128_t>();
+    const uint128_t okvs_seed = payload[0];
+    uint128_t* encoded = payload + 1;
+    if (options.okvs_backend == OkvsBackend::kBaxos) {
+      auto baxos = MakeBaxos(receiver_size, okvs_seed, options.party_threads);
+      ProtocolDebugLog(ctx, "protocol", "sender baxos decode start");
+      YACL_ENFORCE(static_cast<size_t>(pbuf.size()) ==
+                       (baxos.size() + 1) * sizeof(uint128_t),
+                   "OKVS payload size mismatch");
+      baxos.Decode(absl::MakeSpan(sender_set), absl::MakeSpan(decoded),
+                   absl::Span<uint128_t>(encoded, baxos.size()));
+      ProtocolDebugLog(ctx, "protocol", "sender baxos decode done");
+    } else {
+      auto bandokvs = MakeBandOkvs(receiver_size, okvs_seed);
+      YACL_ENFORCE(
+          CpuSupportsAvx512F(),
+          "bandokvs backend requires AVX-512F support on this machine");
+      {
+        std::ostringstream oss;
+        oss << "sender init sender_size=" << sender_set.size()
+            << ", receiver_size=" << receiver_size
+            << ", party_threads=" << options.party_threads
+            << ", peqt_bits=" << peqt_width_bits
+            << ", num_items=" << bandokvs.num_items
+            << ", num_vars=" << bandokvs.num_vars
+            << ", size=" << bandokvs.okvs.Size()
+            << ", band_length=" << bandokvs.band_length;
+        BandOkvsDebugLog(oss.str());
+      }
+      BandOkvsDebugLog("sender received bandokvs payload bytes=" +
+                       std::to_string(pbuf.size()));
+      YACL_ENFORCE(static_cast<size_t>(pbuf.size()) ==
+                       (bandokvs.okvs.Size() + 1) * sizeof(uint128_t),
+                   "bandokvs payload size mismatch");
+      bandokvs.okvs.Decode(
+          reinterpret_cast<const oc::block*>(sender_set.data()),
+          reinterpret_cast<const oc::block*>(encoded),
+          reinterpret_cast<oc::block*>(decoded.data()));
+      BandOkvsDebugLog("sender finished bandokvs decode");
     }
-    BandOkvsDebugLog("sender received bandokvs payload bytes=" +
-                     std::to_string(pbuf.size()));
-    std::vector<uint128_t> p(bandokvs.okvs.Size(), 0);
-    YACL_ENFORCE(static_cast<size_t>(pbuf.size()) ==
-                     (p.size() + 1) * sizeof(uint128_t),
-                 "bandokvs payload size mismatch");
-    std::memcpy(p.data(),
-                reinterpret_cast<const uint8_t*>(pbuf.data()) +
-                    sizeof(uint128_t),
-                p.size() * sizeof(uint128_t));
-    bandokvs.okvs.Decode(reinterpret_cast<const oc::block*>(sender_set.data()),
-                         reinterpret_cast<const oc::block*>(p.data()),
-                         reinterpret_cast<oc::block*>(decoded.data()));
-    BandOkvsDebugLog("sender finished bandokvs decode");
   }
 
   for (size_t i = 0; i < sender_set.size(); ++i) {
@@ -670,68 +666,88 @@ LocalMembershipShareState RunLinearSsmqrpmtReceiverCore(
                                      options.okvs_backend};
   }
 
-  ProtocolDebugLog(ctx, "protocol", "receiver prf eval start");
-  auto receiver_prf = EvalAltModPrf(ssoprf_key, receiver_set);
-  ProtocolDebugLog(ctx, "protocol", "receiver prf eval done");
+  {
+    ProtocolDebugLog(ctx, "protocol", "receiver prf eval start");
+    auto receiver_prf = EvalAltModPrf(ssoprf_key, receiver_set);
+    ProtocolDebugLog(ctx, "protocol", "receiver prf eval done");
 
-  const uint128_t okvs_seed = yacl::crypto::FastRandU128();
-  std::vector<uint128_t> p;
-  if (options.okvs_backend == OkvsBackend::kBaxos) {
-    auto baxos =
-        MakeBaxos(receiver_set.size(), okvs_seed, options.party_threads);
-    ProtocolDebugLog(ctx, "protocol", "receiver baxos encode start");
-    p.assign(baxos.size(), 0);
-    baxos.Solve(absl::MakeSpan(receiver_set), absl::MakeSpan(receiver_prf),
-                absl::MakeSpan(p));
-    ProtocolDebugLog(ctx, "protocol", "receiver baxos encode done");
-  } else {
-    auto bandokvs = MakeBandOkvs(receiver_set.size(), okvs_seed);
-    YACL_ENFORCE(CpuSupportsAvx512F(),
-                 "bandokvs backend requires AVX-512F support on this machine");
-    {
-      std::ostringstream oss;
-      oss << "receiver init sender_size=" << sender_size
-          << ", receiver_size=" << receiver_set.size()
-          << ", party_threads=" << options.party_threads
-          << ", peqt_bits=" << peqt_width_bits
-          << ", num_items=" << bandokvs.num_items
-          << ", num_vars=" << bandokvs.num_vars
-          << ", size=" << bandokvs.okvs.Size()
-          << ", band_length=" << bandokvs.band_length;
-      BandOkvsDebugLog(oss.str());
+    uint128_t okvs_seed = yacl::crypto::FastRandU128();
+    yacl::Buffer okvs_payload;
+    if (options.okvs_backend == OkvsBackend::kBaxos) {
+      auto baxos =
+          MakeBaxos(receiver_set.size(), okvs_seed, options.party_threads);
+      const size_t payload_blocks = baxos.size() + 1;
+      okvs_payload.resize(payload_blocks * sizeof(uint128_t));
+      auto* blocks = okvs_payload.data<uint128_t>();
+      std::fill(blocks, blocks + payload_blocks, uint128_t{0});
+      blocks[0] = okvs_seed;
+      ProtocolDebugLog(ctx, "protocol", "receiver baxos encode start");
+      baxos.Solve(absl::MakeSpan(receiver_set), absl::MakeSpan(receiver_prf),
+                  absl::Span<uint128_t>(blocks + 1, baxos.size()));
+      ProtocolDebugLog(ctx, "protocol", "receiver baxos encode done");
+    } else {
+      YACL_ENFORCE(
+          CpuSupportsAvx512F(),
+          "bandokvs backend requires AVX-512F support on this machine");
+      constexpr size_t kMaxBandOkvsAttempts = 32;
+      bool encoded = false;
+      for (size_t attempt = 0; attempt < kMaxBandOkvsAttempts; ++attempt) {
+        if (attempt != 0) {
+          okvs_seed = yacl::crypto::FastRandU128();
+        }
+        auto bandokvs = MakeBandOkvs(receiver_set.size(), okvs_seed);
+        {
+          std::ostringstream oss;
+          oss << "receiver init sender_size=" << sender_size
+              << ", receiver_size=" << receiver_set.size()
+              << ", party_threads=" << options.party_threads
+              << ", peqt_bits=" << peqt_width_bits
+              << ", num_items=" << bandokvs.num_items
+              << ", num_vars=" << bandokvs.num_vars
+              << ", size=" << bandokvs.okvs.Size()
+              << ", band_length=" << bandokvs.band_length
+              << ", attempt=" << (attempt + 1);
+          BandOkvsDebugLog(oss.str());
+        }
+        BandOkvsDebugLog("receiver starts bandokvs encode");
+        const size_t payload_blocks = bandokvs.okvs.Size() + 1;
+        okvs_payload.resize(payload_blocks * sizeof(uint128_t));
+        auto* blocks = okvs_payload.data<uint128_t>();
+        std::fill(blocks, blocks + payload_blocks, uint128_t{0});
+        blocks[0] = okvs_seed;
+        const auto encode_begin = std::chrono::steady_clock::now();
+        encoded = bandokvs.okvs.Encode(
+            reinterpret_cast<const oc::block*>(receiver_set.data()),
+            reinterpret_cast<const oc::block*>(receiver_prf.data()),
+            reinterpret_cast<oc::block*>(blocks + 1));
+        const auto encode_end = std::chrono::steady_clock::now();
+        {
+          const double elapsed_s =
+              std::chrono::duration<double>(encode_end - encode_begin).count();
+          std::ostringstream oss;
+          oss << "receiver finished bandokvs encode"
+              << ", elapsed_s=" << elapsed_s
+              << ", encoded=" << (encoded ? "true" : "false");
+          BandOkvsDebugLog(oss.str());
+        }
+        if (encoded) {
+          DebugBandOkvsSelfCheck(bandokvs, receiver_set, receiver_prf,
+                                 blocks + 1);
+          break;
+        }
+      }
+      YACL_ENFORCE(
+          encoded,
+          "bandokvs Encode failed after {} independent layout seeds",
+          kMaxBandOkvsAttempts);
     }
-    BandOkvsDebugLog("receiver starts bandokvs encode");
-    p.assign(bandokvs.okvs.Size(), 0);
-    const auto encode_begin = std::chrono::steady_clock::now();
-    const bool ok = bandokvs.okvs.Encode(
-        reinterpret_cast<const oc::block*>(receiver_set.data()),
-        reinterpret_cast<const oc::block*>(receiver_prf.data()),
-        reinterpret_cast<oc::block*>(p.data()));
-    const auto encode_end = std::chrono::steady_clock::now();
-    YACL_ENFORCE(ok, "bandokvs Encode failed");
-    {
-      const double elapsed_s =
-          std::chrono::duration<double>(encode_end - encode_begin).count();
-      std::ostringstream oss;
-      oss << "receiver finished bandokvs encode"
-          << ", elapsed_s=" << elapsed_s;
-      BandOkvsDebugLog(oss.str());
-    }
-    DebugBandOkvsSelfCheck(bandokvs, receiver_set, receiver_prf, p);
+
+    ProtocolDebugLog(ctx, "protocol",
+                     "receiver send okvs payload bytes=" +
+                         std::to_string(okvs_payload.size()));
+    ctx->SendAsync(ctx->NextRank(), std::move(okvs_payload),
+                   "onemalpsu_okvs");
   }
-
-  std::vector<uint128_t> okvs_payload(p.size() + 1);
-  okvs_payload[0] = okvs_seed;
-  std::copy(p.begin(), p.end(), okvs_payload.begin() + 1);
-  ProtocolDebugLog(ctx, "protocol",
-                   "receiver send okvs payload bytes=" +
-                       std::to_string(okvs_payload.size() *
-                                      sizeof(uint128_t)));
-  ctx->SendAsync(ctx->NextRank(),
-                 yacl::ByteContainerView(
-                     okvs_payload.data(),
-                     okvs_payload.size() * sizeof(uint128_t)),
-                 "onemalpsu_okvs");
 
   ProtocolDebugLog(ctx, "protocol", "receiver peqt start");
   auto membership_share =
