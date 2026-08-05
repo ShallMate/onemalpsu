@@ -1,5 +1,6 @@
 #include "examples/onemalpsu/checked_aprr24/packed_fcom.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <stdexcept>
@@ -44,6 +45,18 @@ std::vector<F82t> DecodeVector(const std::vector<std::uint8_t>& payload,
   return values;
 }
 
+F82t DecodeElement(const std::vector<std::uint8_t>& payload,
+                   std::size_t index) {
+  std::array<std::uint8_t, F82t::kWireBytes> encoded{};
+  std::memcpy(encoded.data(), payload.data() + index * F82t::kWireBytes,
+              encoded.size());
+  auto decoded = F82t::Decode(encoded);
+  if (!decoded) {
+    throw std::runtime_error("non-canonical packed FCom payload");
+  }
+  return *decoded;
+}
+
 F82t ChallengeFromBlock(const osuCrypto::block& seed) {
   F82t challenge;
   F82tCoeffCtx{}.fromBlock(challenge, seed);
@@ -59,88 +72,158 @@ F82t Compress(const std::vector<F82t>& values, const F82t& challenge) {
   return accumulator;
 }
 
-template <typename State>
-State EncodeAImpl(State input, std::size_t groups) {
+void AddSpan(F82t* destination, const F82t* source, std::size_t count) {
+  for (std::size_t i = 0; i < count; ++i) {
+    destination[i] += source[i];
+  }
+}
+
+void EncodeARows(std::vector<F82t>& first, std::vector<F82t>* second,
+                 std::size_t groups) {
   constexpr std::size_t kInputRows = secJoin::AltModPrf::KeySize;
-  constexpr std::size_t kOutputRows = secJoin::AltModPrf::MidSize;
-  if (input.value.size() != kInputRows * groups) {
+  if (first.size() != kInputRows * groups) {
     throw std::runtime_error("packed APRR24 A input length mismatch");
   }
-  if constexpr (requires { input.tag; }) {
-    if (input.tag.size() != input.value.size()) {
-      throw std::runtime_error("packed APRR24 prover auth length mismatch");
-    }
+  if (second != nullptr && second->size() != first.size()) {
+    throw std::runtime_error("packed APRR24 prover auth length mismatch");
   }
 
-  const auto encode_one = [&](std::vector<F82t> values) {
-    std::vector<F82t> output(kOutputRows * groups, F82t::Zero());
-    const auto& code = secJoin::AltModPrf::mACode;
-    for (std::size_t group = 0; group < groups; ++group) {
-      for (std::size_t row = 1; row < kInputRows; ++row) {
-        values[row * groups + group] +=
-            values[(row - 1) * groups + group];
-      }
-      for (std::size_t pass = 0; pass + 1 < code.mPerms.size(); ++pass) {
-        for (std::size_t row = 1; row < kInputRows; ++row) {
-          const auto dst = code.mPerms[pass][row];
-          const auto src = code.mPerms[pass][row - 1];
-          values[dst * groups + group] += values[src * groups + group];
-        }
-      }
-      for (std::size_t row = 0; row < kOutputRows; ++row) {
-        output[row * groups + group] =
-            values[code.mPerms.back()[row] * groups + group];
+  for (std::size_t row = 1; row < kInputRows; ++row) {
+    AddSpan(first.data() + row * groups,
+            first.data() + (row - 1) * groups, groups);
+    if (second != nullptr) {
+      AddSpan(second->data() + row * groups,
+              second->data() + (row - 1) * groups, groups);
+    }
+  }
+  const auto& code = secJoin::AltModPrf::mACode;
+  for (std::size_t pass = 0; pass + 1 < code.mPerms.size(); ++pass) {
+    for (std::size_t row = 1; row < kInputRows; ++row) {
+      const auto destination = code.mPerms[pass][row];
+      const auto source = code.mPerms[pass][row - 1];
+      AddSpan(first.data() + destination * groups,
+              first.data() + source * groups, groups);
+      if (second != nullptr) {
+        AddSpan(second->data() + destination * groups,
+                second->data() + source * groups, groups);
       }
     }
-    return output;
-  };
-
-  input.value = encode_one(std::move(input.value));
-  if constexpr (requires { input.tag; }) {
-    input.tag = encode_one(std::move(input.tag));
   }
+}
+
+std::vector<F82t> GatherAOutput(std::vector<F82t> input,
+                               std::size_t groups) {
+  constexpr std::size_t kOutputRows = secJoin::AltModPrf::MidSize;
+  std::vector<F82t> output(kOutputRows * groups);
+  const auto& final_permutation = secJoin::AltModPrf::mACode.mPerms.back();
+  for (std::size_t row = 0; row < kOutputRows; ++row) {
+    std::copy_n(input.data() + final_permutation[row] * groups, groups,
+                output.data() + row * groups);
+  }
+  return output;
+}
+
+PackedFComProver EncodeAProverImpl(PackedFComProver input,
+                                    std::size_t groups) {
+  EncodeARows(input.value, &input.tag, groups);
+  input.value = GatherAOutput(std::move(input.value), groups);
+  input.tag = GatherAOutput(std::move(input.tag), groups);
   return input;
 }
 
 PackedFComVerifier EncodeAVerifierImpl(PackedFComVerifier input,
                                        std::size_t groups) {
-  struct KeyState {
-    std::vector<F82t> value;
-  } state{std::move(input.key)};
-  state = EncodeAImpl(std::move(state), groups);
-  input.key = std::move(state.value);
+  EncodeARows(input.key, nullptr, groups);
+  input.key = GatherAOutput(std::move(input.key), groups);
   return input;
 }
 
 }  // namespace
 
-macoro::task<PackedFComProver> CommitPackedF3Prover(
-    const std::vector<F82t>& values, osuCrypto::PRNG& prng,
-    coproto::Socket& socket) {
-  auto vole = co_await ReceiveCheckedF82tVole(values.size(), prng, socket);
+struct PackedFComProverSession::Impl {
+  Impl(osuCrypto::PRNG& session_prng, coproto::Socket& session_socket)
+      : prng(session_prng), socket(session_socket) {}
+
+  osuCrypto::PRNG& prng;
+  coproto::Socket& socket;
+  F82tVoleReceiverSession vole;
+};
+
+PackedFComProverSession::PackedFComProverSession(
+    osuCrypto::PRNG& prng, coproto::Socket& socket)
+    : impl_(std::make_unique<Impl>(prng, socket)) {}
+PackedFComProverSession::~PackedFComProverSession() = default;
+PackedFComProverSession::PackedFComProverSession(
+    PackedFComProverSession&&) noexcept = default;
+PackedFComProverSession& PackedFComProverSession::operator=(
+    PackedFComProverSession&&) noexcept = default;
+
+macoro::task<PackedFComProver> PackedFComProverSession::Commit(
+    std::vector<F82t> values) {
+  auto vole = co_await impl_->vole.Generate(values.size(), impl_->prng,
+                                            impl_->socket);
   std::vector<F82t> correction(values.size());
   for (std::size_t i = 0; i < values.size(); ++i) {
     correction[i] = values[i] - vole.value[i];
   }
-  co_await socket.send(EncodeVector(correction));
-  co_return PackedFComProver{values, std::move(vole.tag)};
+  auto encoded_correction = EncodeVector(correction);
+  co_await impl_->socket.send(std::move(encoded_correction));
+  co_return PackedFComProver{std::move(values), std::move(vole.tag)};
 }
 
-macoro::task<PackedFComVerifier> CommitPackedF3Verifier(
-    std::size_t count, osuCrypto::PRNG& prng, coproto::Socket& socket) {
-  auto vole = co_await SendCheckedF82tVole(count, prng, socket);
-  std::vector<std::uint8_t> payload;
-  co_await socket.recv(payload);
-  const auto correction = DecodeVector(payload, count);
+struct PackedFComVerifierSession::Impl {
+  Impl(osuCrypto::PRNG& session_prng, coproto::Socket& session_socket)
+      : prng(session_prng), socket(session_socket), vole(session_prng) {}
+
+  osuCrypto::PRNG& prng;
+  coproto::Socket& socket;
+  F82tVoleSenderSession vole;
+};
+
+PackedFComVerifierSession::PackedFComVerifierSession(
+    osuCrypto::PRNG& prng, coproto::Socket& socket)
+    : impl_(std::make_unique<Impl>(prng, socket)) {}
+PackedFComVerifierSession::~PackedFComVerifierSession() = default;
+PackedFComVerifierSession::PackedFComVerifierSession(
+    PackedFComVerifierSession&&) noexcept = default;
+PackedFComVerifierSession& PackedFComVerifierSession::operator=(
+    PackedFComVerifierSession&&) noexcept = default;
+
+const F82t& PackedFComVerifierSession::delta() const {
+  return impl_->vole.delta();
+}
+
+macoro::task<PackedFComVerifier> PackedFComVerifierSession::Commit(
+    std::size_t count) {
+  auto vole =
+      co_await impl_->vole.Generate(count, impl_->prng, impl_->socket);
+  std::vector<std::uint8_t> payload(count * F82t::kWireBytes);
+  co_await impl_->socket.recv(payload);
+  if (payload.size() != count * F82t::kWireBytes) {
+    throw std::runtime_error("bad packed FCom payload length");
+  }
   const F82tMulConst multiply_delta(vole.delta);
   for (std::size_t i = 0; i < count; ++i) {
-    vole.key[i] -= multiply_delta.Mul(correction[i]);
+    vole.key[i] -= multiply_delta.Mul(DecodeElement(payload, i));
   }
   co_return PackedFComVerifier{vole.delta, std::move(vole.key)};
 }
 
+macoro::task<PackedFComProver> CommitPackedF3Prover(
+    std::vector<F82t> values, osuCrypto::PRNG& prng,
+    coproto::Socket& socket) {
+  PackedFComProverSession session(prng, socket);
+  co_return co_await session.Commit(std::move(values));
+}
+
+macoro::task<PackedFComVerifier> CommitPackedF3Verifier(
+    std::size_t count, osuCrypto::PRNG& prng, coproto::Socket& socket) {
+  PackedFComVerifierSession session(prng, socket);
+  co_return co_await session.Commit(count);
+}
+
 PackedFComProver EncodeA(PackedFComProver input, std::size_t groups) {
-  return EncodeAImpl(std::move(input), groups);
+  return EncodeAProverImpl(std::move(input), groups);
 }
 
 PackedFComVerifier EncodeA(PackedFComVerifier input, std::size_t groups) {
@@ -149,117 +232,137 @@ PackedFComVerifier EncodeA(PackedFComVerifier input, std::size_t groups) {
 
 PackedFComProver Add(const PackedFComProver& lhs,
                      const PackedFComProver& rhs) {
-  if (lhs.value.size() != rhs.value.size() ||
-      lhs.tag.size() != rhs.tag.size() || lhs.value.size() != lhs.tag.size()) {
-    throw std::runtime_error("packed FCom prover add length mismatch");
-  }
-  PackedFComProver output;
-  output.value.resize(lhs.value.size());
-  output.tag.resize(lhs.tag.size());
-  for (std::size_t i = 0; i < output.value.size(); ++i) {
-    output.value[i] = lhs.value[i] + rhs.value[i];
-    output.tag[i] = lhs.tag[i] + rhs.tag[i];
-  }
+  PackedFComProver output = lhs;
+  AddInPlace(output, rhs);
   return output;
 }
 
 PackedFComVerifier Add(const PackedFComVerifier& lhs,
                        const PackedFComVerifier& rhs) {
-  if (lhs.delta != rhs.delta || lhs.key.size() != rhs.key.size()) {
-    throw std::runtime_error("packed FCom verifier add domain mismatch");
-  }
-  PackedFComVerifier output{lhs.delta, std::vector<F82t>(lhs.key.size())};
-  for (std::size_t i = 0; i < output.key.size(); ++i) {
-    output.key[i] = lhs.key[i] + rhs.key[i];
-  }
+  PackedFComVerifier output = lhs;
+  AddInPlace(output, rhs);
   return output;
 }
 
 PackedFComProver Subtract(const PackedFComProver& lhs,
                           const PackedFComProver& rhs) {
-  if (lhs.value.size() != rhs.value.size() ||
-      lhs.tag.size() != rhs.tag.size() || lhs.value.size() != lhs.tag.size()) {
-    throw std::runtime_error("packed FCom prover subtract length mismatch");
-  }
-  PackedFComProver output;
-  output.value.resize(lhs.value.size());
-  output.tag.resize(lhs.tag.size());
-  for (std::size_t i = 0; i < output.value.size(); ++i) {
-    output.value[i] = lhs.value[i] - rhs.value[i];
-    output.tag[i] = lhs.tag[i] - rhs.tag[i];
-  }
+  PackedFComProver output = lhs;
+  SubtractInPlace(output, rhs);
   return output;
 }
 
 PackedFComVerifier Subtract(const PackedFComVerifier& lhs,
                             const PackedFComVerifier& rhs) {
+  PackedFComVerifier output = lhs;
+  SubtractInPlace(output, rhs);
+  return output;
+}
+
+void AddInPlace(PackedFComProver& lhs, const PackedFComProver& rhs) {
+  if (lhs.value.size() != rhs.value.size() ||
+      lhs.tag.size() != rhs.tag.size() || lhs.value.size() != lhs.tag.size()) {
+    throw std::runtime_error("packed FCom prover add length mismatch");
+  }
+  for (std::size_t i = 0; i < lhs.value.size(); ++i) {
+    lhs.value[i] += rhs.value[i];
+    lhs.tag[i] += rhs.tag[i];
+  }
+}
+
+void AddInPlace(PackedFComVerifier& lhs, const PackedFComVerifier& rhs) {
+  if (lhs.delta != rhs.delta || lhs.key.size() != rhs.key.size()) {
+    throw std::runtime_error("packed FCom verifier add domain mismatch");
+  }
+  for (std::size_t i = 0; i < lhs.key.size(); ++i) {
+    lhs.key[i] += rhs.key[i];
+  }
+}
+
+void SubtractInPlace(PackedFComProver& lhs,
+                     const PackedFComProver& rhs) {
+  if (lhs.value.size() != rhs.value.size() ||
+      lhs.tag.size() != rhs.tag.size() || lhs.value.size() != lhs.tag.size()) {
+    throw std::runtime_error("packed FCom prover subtract length mismatch");
+  }
+  for (std::size_t i = 0; i < lhs.value.size(); ++i) {
+    lhs.value[i] -= rhs.value[i];
+    lhs.tag[i] -= rhs.tag[i];
+  }
+}
+
+void SubtractInPlace(PackedFComVerifier& lhs,
+                     const PackedFComVerifier& rhs) {
   if (lhs.delta != rhs.delta || lhs.key.size() != rhs.key.size()) {
     throw std::runtime_error("packed FCom verifier subtract domain mismatch");
   }
-  PackedFComVerifier output{lhs.delta, std::vector<F82t>(lhs.key.size())};
-  for (std::size_t i = 0; i < output.key.size(); ++i) {
-    output.key[i] = lhs.key[i] - rhs.key[i];
+  for (std::size_t i = 0; i < lhs.key.size(); ++i) {
+    lhs.key[i] -= rhs.key[i];
   }
-  return output;
 }
 
 PackedFComProver ScaleTrit(const PackedFComProver& input,
                           std::uint8_t trit) {
-  if (trit > 2 || input.value.size() != input.tag.size()) {
-    throw std::runtime_error("bad packed FCom prover trit scaling");
-  }
-  PackedFComProver output;
-  output.value.resize(input.value.size());
-  output.tag.resize(input.tag.size());
-  for (std::size_t i = 0; i < output.value.size(); ++i) {
-    if (trit == 0) {
-      output.value[i] = F82t::Zero();
-      output.tag[i] = F82t::Zero();
-    } else if (trit == 1) {
-      output.value[i] = input.value[i];
-      output.tag[i] = input.tag[i];
-    } else {
-      output.value[i] = -input.value[i];
-      output.tag[i] = -input.tag[i];
-    }
-  }
+  PackedFComProver output = input;
+  ScaleTritInPlace(output, trit);
   return output;
 }
 
 PackedFComVerifier ScaleTrit(const PackedFComVerifier& input,
                             std::uint8_t trit) {
+  PackedFComVerifier output = input;
+  ScaleTritInPlace(output, trit);
+  return output;
+}
+
+void ScaleTritInPlace(PackedFComProver& input, std::uint8_t trit) {
+  if (trit > 2 || input.value.size() != input.tag.size()) {
+    throw std::runtime_error("bad packed FCom prover trit scaling");
+  }
+  for (std::size_t i = 0; i < input.value.size(); ++i) {
+    if (trit == 0) {
+      input.value[i] = F82t::Zero();
+      input.tag[i] = F82t::Zero();
+    } else if (trit == 2) {
+      input.value[i] = -input.value[i];
+      input.tag[i] = -input.tag[i];
+    }
+  }
+}
+
+void ScaleTritInPlace(PackedFComVerifier& input, std::uint8_t trit) {
   if (trit > 2) {
     throw std::runtime_error("bad packed FCom verifier trit scaling");
   }
-  PackedFComVerifier output{input.delta,
-                            std::vector<F82t>(input.key.size())};
-  for (std::size_t i = 0; i < output.key.size(); ++i) {
-    output.key[i] = trit == 0 ? F82t::Zero()
-                    : trit == 1 ? input.key[i]
-                                : -input.key[i];
+  for (auto& key : input.key) {
+    if (trit == 0) {
+      key = F82t::Zero();
+    } else if (trit == 2) {
+      key = -key;
+    }
   }
-  return output;
 }
 
 macoro::task<> OpenPackedF3Prover(const PackedFComProver& input,
                                  osuCrypto::PRNG&,
                                  coproto::Socket& socket) {
-  co_await socket.send(EncodeVector(input.value));
+  auto encoded_values = EncodeVector(input.value);
+  co_await socket.send(std::move(encoded_values));
   osuCrypto::block seed;
   co_await socket.recv(seed);
   const auto compressed_tag = Compress(input.tag, ChallengeFromBlock(seed));
-  co_await socket.send(EncodeVector({compressed_tag}));
+  auto encoded_tag = EncodeVector({compressed_tag});
+  co_await socket.send(std::move(encoded_tag));
 }
 
 macoro::task<std::vector<F82t>> OpenPackedF3Verifier(
     const PackedFComVerifier& input, osuCrypto::PRNG& prng,
     coproto::Socket& socket) {
-  std::vector<std::uint8_t> payload;
+  std::vector<std::uint8_t> payload(input.key.size() * F82t::kWireBytes);
   co_await socket.recv(payload);
   auto values = DecodeVector(payload, input.key.size());
   const auto seed = prng.get<osuCrypto::block>();
   co_await socket.send(seed);
-  std::vector<std::uint8_t> tag_payload;
+  std::vector<std::uint8_t> tag_payload(F82t::kWireBytes);
   co_await socket.recv(tag_payload);
   const auto tag = DecodeVector(tag_payload, 1)[0];
   const auto challenge = ChallengeFromBlock(seed);
@@ -272,19 +375,33 @@ macoro::task<std::vector<F82t>> OpenPackedF3Verifier(
 }
 
 macoro::task<> CheckZeroProver(const PackedFComProver& residual,
-                              osuCrypto::PRNG& prng,
+                              osuCrypto::PRNG&,
                               coproto::Socket& socket) {
-  co_await OpenPackedF3Prover(residual, prng, socket);
+  if (residual.value.size() != residual.tag.size()) {
+    throw std::runtime_error("packed FCom zero-check length mismatch");
+  }
+  osuCrypto::block seed;
+  co_await socket.recv(seed);
+  const auto challenge = ChallengeFromBlock(seed);
+  const F82t value = Compress(residual.value, challenge);
+  const F82t tag = Compress(residual.tag, challenge);
+  auto encoded_opening = EncodeVector({value, tag});
+  co_await socket.send(std::move(encoded_opening));
 }
 
 macoro::task<> CheckZeroVerifier(const PackedFComVerifier& residual,
                                 osuCrypto::PRNG& prng,
                                 coproto::Socket& socket) {
-  const auto values = co_await OpenPackedF3Verifier(residual, prng, socket);
-  for (const auto& value : values) {
-    if (!value.IsZero()) {
-      throw std::runtime_error("checked APRR24 residual is nonzero");
-    }
+  const auto seed = prng.get<osuCrypto::block>();
+  co_await socket.send(seed);
+  std::vector<std::uint8_t> payload(2 * F82t::kWireBytes);
+  co_await socket.recv(payload);
+  const auto opening = DecodeVector(payload, 2);
+  const auto challenge = ChallengeFromBlock(seed);
+  const F82t expected = Compress(residual.key, challenge) +
+                        opening[0] * residual.delta;
+  if (!opening[0].IsZero() || opening[1] != expected) {
+    throw std::runtime_error("checked APRR24 residual zero-check failed");
   }
 }
 

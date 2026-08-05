@@ -121,6 +121,34 @@ yacl_cc_binary(
     deps = COMMON_DEPS,
 )
 
+yacl_cc_binary(
+    name = "checked_f82t_vole_smoke",
+    srcs = [
+        "checked_aprr24/active_vole_smoke.cc",
+        "checked_aprr24/active_vole.h",
+        "checked_aprr24/active_vole.cc",
+        "checked_aprr24/f82t.h",
+        "checked_aprr24/f82t.cc",
+        "checked_aprr24/f82t_context.h",
+        "checked_aprr24/packed_fcom.h",
+        "checked_aprr24/packed_fcom.cc",
+        "silent_code.h",
+    ],
+    copts = COMMON_COPTS,
+    defines = ["COPROTO_ENABLE_BOOST"],
+    linkopts = [
+        "-no-pie",
+        "-fopenmp",
+        "-lssl",
+        "-lcrypto",
+    ],
+    deps = [
+        "//yacl/crypto/rand:rand",
+        "@com_github_osu_crypto_libote//:all_deps",
+        "@local_secure_join_usr//:securejoin_libs",
+    ],
+)
+
 alias(
     name = "onemalpsu",
     actual = ":onemalpsu_sender",

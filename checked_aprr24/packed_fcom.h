@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <vector>
 
 #include <cryptoTools/Crypto/PRNG.h>
@@ -25,8 +26,41 @@ struct PackedFComVerifier {
   std::vector<F82t> key;
 };
 
+class PackedFComProverSession {
+ public:
+  PackedFComProverSession(osuCrypto::PRNG& prng, coproto::Socket& socket);
+  ~PackedFComProverSession();
+  PackedFComProverSession(PackedFComProverSession&&) noexcept;
+  PackedFComProverSession& operator=(PackedFComProverSession&&) noexcept;
+  PackedFComProverSession(const PackedFComProverSession&) = delete;
+  PackedFComProverSession& operator=(const PackedFComProverSession&) = delete;
+
+  macoro::task<PackedFComProver> Commit(std::vector<F82t> values);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+class PackedFComVerifierSession {
+ public:
+  PackedFComVerifierSession(osuCrypto::PRNG& prng, coproto::Socket& socket);
+  ~PackedFComVerifierSession();
+  PackedFComVerifierSession(PackedFComVerifierSession&&) noexcept;
+  PackedFComVerifierSession& operator=(PackedFComVerifierSession&&) noexcept;
+  PackedFComVerifierSession(const PackedFComVerifierSession&) = delete;
+  PackedFComVerifierSession& operator=(const PackedFComVerifierSession&) = delete;
+
+  const F82t& delta() const;
+  macoro::task<PackedFComVerifier> Commit(std::size_t count);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 macoro::task<PackedFComProver> CommitPackedF3Prover(
-    const std::vector<F82t>& values, osuCrypto::PRNG& prng,
+    std::vector<F82t> values, osuCrypto::PRNG& prng,
     coproto::Socket& socket);
 
 macoro::task<PackedFComVerifier> CommitPackedF3Verifier(
@@ -46,11 +80,20 @@ PackedFComProver Subtract(const PackedFComProver& lhs,
 PackedFComVerifier Subtract(const PackedFComVerifier& lhs,
                             const PackedFComVerifier& rhs);
 
+void AddInPlace(PackedFComProver& lhs, const PackedFComProver& rhs);
+void AddInPlace(PackedFComVerifier& lhs, const PackedFComVerifier& rhs);
+void SubtractInPlace(PackedFComProver& lhs,
+                     const PackedFComProver& rhs);
+void SubtractInPlace(PackedFComVerifier& lhs,
+                     const PackedFComVerifier& rhs);
+
 // Multiply every packed value by a public base-field trit (0, 1, or 2).
 PackedFComProver ScaleTrit(const PackedFComProver& input,
                           std::uint8_t trit);
 PackedFComVerifier ScaleTrit(const PackedFComVerifier& input,
                             std::uint8_t trit);
+void ScaleTritInPlace(PackedFComProver& input, std::uint8_t trit);
+void ScaleTritInPlace(PackedFComVerifier& input, std::uint8_t trit);
 
 // Open all packed values and verify them with one F82t random-linear MAC
 // check.  Used for eta=u1-rho.

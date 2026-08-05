@@ -144,10 +144,42 @@ std::vector<uint8_t> RecvPackedBits(
   return out;
 }
 
-okvs::Baxos MakeBaxos(size_t n, uint128_t seed) {
+size_t RoundUpPowerOfTwo(size_t value) {
+  if (value <= 1) {
+    return 1;
+  }
+  --value;
+  for (size_t shift = 1; shift < sizeof(size_t) * 8; shift <<= 1) {
+    value |= value >> shift;
+  }
+  return value + 1;
+}
+
+size_t BaxosBinSize(size_t n, size_t thread_budget) {
+  if (const char* configured = std::getenv("ONEMALPSU_BAXOS_BIN_SIZE")) {
+    try {
+      const auto parsed = std::stoull(configured);
+      YACL_ENFORCE(parsed > 0 && parsed <= n,
+                   "ONEMALPSU_BAXOS_BIN_SIZE must be in [1,{}], got={}", n,
+                   parsed);
+      return static_cast<size_t>(parsed);
+    } catch (const std::invalid_argument&) {
+      YACL_THROW("invalid ONEMALPSU_BAXOS_BIN_SIZE={}", configured);
+    } catch (const std::out_of_range&) {
+      YACL_THROW("out-of-range ONEMALPSU_BAXOS_BIN_SIZE={}", configured);
+    }
+  }
+  const size_t target = std::max<size_t>(
+      1, n / (8 * std::max<size_t>(size_t{1}, thread_budget)));
+  return std::min(n, std::clamp(RoundUpPowerOfTwo(target), size_t{1} << 12,
+                                size_t{1} << 15));
+}
+
+okvs::Baxos MakeBaxos(size_t n, uint128_t seed, size_t thread_budget) {
   okvs::Baxos baxos;
   const uint64_t num_items = static_cast<uint64_t>(std::max<size_t>(1, n));
-  const uint64_t bin_size = static_cast<uint64_t>(std::max<size_t>(1, n / 4));
+  const uint64_t bin_size = static_cast<uint64_t>(
+      BaxosBinSize(static_cast<size_t>(num_items), thread_budget));
   baxos.Init(num_items, bin_size, 3, 40, okvs::PaxosParam::DenseType::GF128,
              seed);
   return baxos;
@@ -518,7 +550,7 @@ LocalMembershipShareState RunLinearSsmqrpmtSenderCore(
   std::memcpy(&okvs_seed, pbuf.data(), sizeof(okvs_seed));
   std::vector<uint128_t> decoded(sender_set.size(), 0);
   if (options.okvs_backend == OkvsBackend::kBaxos) {
-    auto baxos = MakeBaxos(receiver_size, okvs_seed);
+    auto baxos = MakeBaxos(receiver_size, okvs_seed, options.party_threads);
     ProtocolDebugLog(ctx, "protocol", "sender baxos decode start");
     std::vector<uint128_t> p(baxos.size(), 0);
     YACL_ENFORCE(static_cast<size_t>(pbuf.size()) ==
@@ -645,7 +677,8 @@ LocalMembershipShareState RunLinearSsmqrpmtReceiverCore(
   const uint128_t okvs_seed = yacl::crypto::FastRandU128();
   std::vector<uint128_t> p;
   if (options.okvs_backend == OkvsBackend::kBaxos) {
-    auto baxos = MakeBaxos(receiver_set.size(), okvs_seed);
+    auto baxos =
+        MakeBaxos(receiver_set.size(), okvs_seed, options.party_threads);
     ProtocolDebugLog(ctx, "protocol", "receiver baxos encode start");
     p.assign(baxos.size(), 0);
     baxos.Solve(absl::MakeSpan(receiver_set), absl::MakeSpan(receiver_prf),

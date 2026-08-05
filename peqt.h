@@ -412,29 +412,39 @@ inline std::vector<uint8_t> RunSemiHonestGmw(
                             "ONEMALPSU_PEQT", thread_budget);
 }
 
-inline void EqU128BatchOneSidedActive(
-    int rank, const uint128_t* my_vec, size_t n, size_t bit_width,
-    const std::string& tag_prefix, size_t batch_idx, size_t gmw_threads,
-    EqualityOutputMode output_mode, uint8_t* output) {
-  if (n == 0) {
+inline void RunOneSidedActiveLane(
+    int rank, const std::vector<uint128_t>& local_input, size_t bit_width,
+    size_t batch_items, size_t lane_idx, size_t lane_count,
+    size_t gmw_threads, EqualityOutputMode output_mode,
+    std::vector<uint8_t>& output) {
+  if (local_input.empty()) {
     return;
   }
-  const std::string address = MakePeqtBatchAddress(batch_idx);
+  const std::string address = MakePeqtBatchAddress(lane_idx);
   auto socket = ConnectPeqtSocket(address, rank == 1);
-  std::vector<uint128_t> input(my_vec, my_vec + n);
+  active_gmw::EqualitySession session(rank, gmw_threads, socket);
   const auto active_mode =
       output_mode == EqualityOutputMode::kOpenToP2
           ? active_gmw::EqualityOutputMode::kOpenToP2
           : active_gmw::EqualityOutputMode::kXorShared;
-  auto result = active_gmw::RunEquality(
-      rank, input, bit_width, gmw_threads, active_mode, socket,
-      tag_prefix + "_B" + std::to_string(batch_idx));
-  if (!result.bits.empty()) {
-    YACL_ENFORCE(result.bits.size() == n,
-                 "active PEQT output size mismatch");
-    std::copy(result.bits.begin(), result.bits.end(), output);
-  } else {
-    std::fill(output, output + n, 0);
+  const size_t batch_count =
+      (local_input.size() + batch_items - 1) / batch_items;
+  for (size_t batch_idx = lane_idx; batch_idx < batch_count;
+       batch_idx += lane_count) {
+    const size_t offset = batch_idx * batch_items;
+    const size_t batch_n =
+        std::min(batch_items, local_input.size() - offset);
+    auto result = session.Run(
+        local_input.data() + offset, batch_n, bit_width, active_mode,
+        batch_idx, "ONEMALPSU_ACTIVE_PEQT_B" + std::to_string(batch_idx));
+    if (!result.bits.empty()) {
+      YACL_ENFORCE(result.bits.size() == batch_n,
+                   "active PEQT output size mismatch");
+      std::copy(result.bits.begin(), result.bits.end(),
+                output.data() + offset);
+    } else {
+      std::fill(output.data() + offset, output.data() + offset + batch_n, 0);
+    }
   }
   FlushLocalSocket(socket);
   local_comm_stats::Record(rank, socket);
@@ -470,26 +480,25 @@ inline std::vector<uint8_t> RunOneSidedAuthenticatedGmw(
   const size_t gmw_threads =
       GmwThreadCount(std::max<size_t>(1, thread_budget), parallel_batches);
   std::vector<uint8_t> output(local_input.size(), 0);
-  std::vector<std::future<void>> inflight(batch_count);
-  size_t launched = 0;
-  size_t completed = 0;
-  while (completed < batch_count) {
-    while (launched < batch_count &&
-           launched - completed < parallel_batches) {
-      const size_t batch_idx = launched++;
-      const size_t offset = batch_idx * batch_items;
-      const size_t batch_n =
-          std::min(batch_items, local_input.size() - offset);
-      inflight[batch_idx] = std::async(
-          std::launch::async,
-          [&, batch_idx, offset, batch_n]() {
-            EqU128BatchOneSidedActive(
-                rank, local_input.data() + offset, batch_n, bit_width,
-                "ONEMALPSU_ACTIVE_PEQT", batch_idx, gmw_threads, output_mode,
-                output.data() + offset);
-          });
-    }
-    inflight[completed++].get();
+  if (parallel_batches == 1) {
+    RunOneSidedActiveLane(rank, local_input, bit_width, batch_items, 0, 1,
+                          gmw_threads, output_mode, output);
+    return output;
+  }
+
+  std::vector<std::future<void>> lanes;
+  lanes.reserve(parallel_batches);
+  for (size_t lane_idx = 0; lane_idx < parallel_batches; ++lane_idx) {
+    lanes.emplace_back(std::async(
+        std::launch::async,
+        [&, lane_idx]() {
+          RunOneSidedActiveLane(rank, local_input, bit_width, batch_items,
+                                lane_idx, parallel_batches, gmw_threads,
+                                output_mode, output);
+        }));
+  }
+  for (auto& lane : lanes) {
+    lane.get();
   }
   return output;
 }

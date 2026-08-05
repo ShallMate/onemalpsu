@@ -1,10 +1,10 @@
 # OneMalPSU 当前实现、OT/编码与优化现状
 
-更新时间：2026-08-04  
-工作目录：`/home/lgw/yacl/examples/onemalpsu`  
-论文：`paper.md`  
-仓库基线：`ad71e3a7bc7513c253392983fb9fef207b3fbe09`  
-本文描述：上述提交之上的当前未提交工作区
+更新时间：2026-08-05
+工作目录：`/home/lgw/yacl/examples/onemalpsu`
+论文：`paper.md`
+仓库父提交：`1823463390a92c5a7f3dd8bebdcc6261f1ef7ca1`
+本文描述：该提交之上的本轮实现与实测结果
 
 ## 1. 结论先写清楚
 
@@ -21,7 +21,8 @@
 - 恶意 P1 输入先固定的 authenticated input procedure；
 - GF(2^128) one-sided wire MAC；
 - malicious Stationary Silent COT 生成的 authenticated input/output masks；
-- 每个 AND 使用两个 committed-choice cross-term OT，choice correction 在发送方表消息前认证打开；
+- 每个 AND 使用两个 committed-choice cross-term OT，choice correction 在发送方 correction 前认证打开；
+- COT block 先经过带 session/batch/gate/lane/branch tweak 的 full-block TMMO，再取一位作为 ROT pad；
 - 每个 AND 输出用第三个 COT mask 重新认证，避免依赖不成立的“投影后 triple”关系；
 - 每个 equality layer 的先提交、后挑战、聚合 MAC 检查；
 - PEQT root 的 authenticated opening；
@@ -49,7 +50,7 @@
 | raw APRR24 SSOPRF key OT | SecureJoin 内部 Silent OT | 同左 | 目前仍是 raw evaluator |
 | APRR24 modulus conversion | SecureJoin F4BitOt，物理 1-out-of-4 | 同左 | `mUseMod2F4Ot=true`，不是物理 1-out-of-3 |
 | 半诚实 GMW triples | libOTe Silent OT，Stationary，`SilentSecType::SemiHonest` | 不使用 | `sh_psu` 专用 |
-| active GMW masks/AND | 不使用 | libOTe malicious Silent COT，Stationary | 全局 GF(2^128) correlation `A=B+c*Delta`；每 AND 为 2 个 committed-choice OT + 1 个 output commitment |
+| active GMW masks/AND | 不使用 | libOTe malicious Silent COT，Stationary | 每条 persistent lane 固定一个全局 GF(2^128) `Delta`；每 AND 为 2 个 committed-choice OT + 1 个 output commitment；COT 经 full-block TMMO 转 ROT |
 | Silent OTE/EQOTE | 不使用 | malicious Stationary Silent random OT | 每 item 一个 ROT key，扩展成三 lane tuple pad |
 | KOS OTE/EQOTE | 不使用 | YACL KOS OT extension | 一次扩展完整请求；当前仍为 3 logical OT/item |
 | 半诚实 value-only EQOTE | YACL SoftSpoken OT，构造参数 `(2,0,false,false)` | 不使用 | 一次 setup，随后跨 batch 连续取 pad；1 OT/item |
@@ -192,7 +193,14 @@ sum chi_i A_i
 - receiver 每 session 采样新的 public 128-bit seed；
 - 网络 payload 第一个 block 是 public seed，后面是 OKVS encoding blocks。
 
-Baxos 后端仍保留。当前 Baxos `bin_size=n/4` 尚未完成 `2^12..2^15` 的 bin-size microbenchmark。
+Baxos 后端仍保留。其默认 `bin_size` 已从 `n/4` 改为：
+
+```text
+target = n / (8 * thread_budget)
+bin_size = clamp(round_up_power_of_two(target), 2^12, 2^15)
+```
+
+并且保证不超过 `n`。可用 `ONEMALPSU_BAXOS_BIN_SIZE` 显式覆盖。当前 CLI 默认仍选择 BandOKVS，因此本轮几次 `2^20` 协议运行没有实际走 Baxos；`2^12..2^15` 的 Baxos encode/decode microbenchmark 尚未完成，不能把这些 BandOKVS 数字误写成 Baxos 调参结果。
 
 ### 3.6 tuple OTE/EQOTE 编码
 
@@ -350,14 +358,29 @@ output_mask: 对计算出的 P1 output share 重新认证
 
 1. P1 先发送并认证打开 `eta_x=x1 XOR rho_x`、`eta_y=y1 XOR rho_y`；
 2. P2 收到整层 opening 后才发送 fresh challenge，P1 返回一个 aggregate MAC；
-3. P2 验证通过后旋转两组 binary OT table，使 physical choice `rho` 被解释为 logical choice `x1`/`y1`；
-4. 第一组 OT 计算 `x1*y2`，第二组 OT 计算 `y1*x2`，P1/P2 各持一个随机 XOR share；
+3. 对 COT `A=B XOR rho*Delta`，双方使用完整 128-bit block 做 TMMO；tweak 唯一绑定 session、batch、global gate、cross lane 和 branch；
+4. P2 对每个 cross term 只发送一个 correlated-message correction bit `d=p0 XOR p1 XOR peer_share`；P1 使用 `p_rho XOR rho*d`，P2 使用 `p0 XOR eta*peer_share`，两者 XOR 正好是目标 cross term；
 5. 双方分别加上本地项 `x1*y1` 和 `x2*y2`，得到正确 AND 的 XOR shares；
 6. P1 用第三个 COT mask 发送 packed correction，将自己的 output share 重新认证；下一层 choice opening或最终 root opening会检查它。
 
-每层只有聚合 opening/MAC frame 和聚合 OT ciphertext frame，没有逐 gate 网络消息。这个构造把 P1 的实际 OT choice 绑定到已认证 wire，同时避免原 direct-projection triple 的代数缺口。
+每层只有聚合 opening/MAC frame、聚合 cross correction frame 和 output re-authentication frame，没有逐 gate 网络消息。这里不能把 COT block 的某一固定线性 bit 直接当 OT pad：同一 `Delta` 跨 gate 复用时会泄漏 receiver-wire XOR。当前实现先做 correlation-robust TMMO，因此不再存在该线性投影漏洞。TMMO 以 8 个 AES block 为一组在 L1/register 工作集内计算，避免物化整层 hash 输入/输出。
 
-### 5.4 两种输出模式
+### 5.4 persistent Stationary lane 和内存布局
+
+active PEQT 现在不是每个 `2^14` batch 新建一次完整会话：
+
+- 每条并发 lane 只建立一个 coproto socket；
+- 每条 lane 只采样一个全局 `Delta` 和 session id；
+- `SilentOtExtReceiver/Sender` 对象在该 lane 的所有 batch 间持续存在，SoftSpoken base-OT extender state 被复用；
+- 每个 batch 仍生成 fresh expanded COT output，batch id 进入 TMMO domain separation；
+- 单核时不再为每个 batch 创建 `std::async`；多核时是固定 persistent lanes 按 round-robin 处理 batch；
+- equality wire 使用 `AuthView` 和两层 ping-pong storage，删除逐 wire、逐 layer 的完整 `Slice`；
+- choice-difference MAC 直接聚合 `wire.auth XOR rho.auth`，不再构造中间 auth vector；
+- P1 的 MAC kernel 只读 tags，P2 才读取 keys 和 selected bits；系数按 1024 blocks 批量生成，并使用 4 个独立 GF(2^128) accumulator。
+
+Stationary 在这里表示 base-extension state 可持续复用，不表示 expanded COT 可以重用；后者每个 batch 都是 fresh 的。
+
+### 5.5 两种输出模式
 
 - `kOpenToP2`：P1 root share 先发送，P2 后发挑战并验 MAC；只 P2 重构 clear equality；
 - `kXorShared`：root 和 fresh joint random wire 的差值被认证打开，双方保留 canonical XOR shares。
@@ -373,7 +396,7 @@ output_mask: 对计算出的 P1 output share 重新认证
 5. equality width 原来是 80 bit，不是现在的 62 bit；
 6. production circuit 还构造大量 `addPrint` node/string。
 
-改成 Stationary + Tungsten，并保留真实单线程预算后，当前 `sh_psu 2^20` 已是约 8.8 秒。也就是说，半诚实分支没有因为 active GMW 变慢；它走独立的普通 GMW 后端。
+改成 Stationary + Tungsten，并保留真实单线程预算后，当前 `sh_psu 2^20` receiver 是 8.335 秒。也就是说，半诚实分支没有因为 active GMW 变慢；它走独立的普通 GMW 后端。其余约 8 秒主要都在 Step 2 的 raw APRR24、OKVS 和普通 GMW preprocessing/online，而不是最终 EQOTE。
 
 ## 7. 这次实际修改了什么
 
@@ -416,7 +439,8 @@ kMaliciousSender:
 - 修复 thread budget，使 `parallel_batches * gmw_threads <= party_threads`；
 - 半诚实 triple generator 改为单 Stationary instance；
 - 新增独立 active GMW backend；
-- active backend 默认内部 batch 为 `2^14`，半诚实 backend 默认为 `2^17`。
+- active backend 默认内部 batch 为 `2^14`，半诚实 backend 默认为 `2^17`；
+- active backend 增加 persistent lane、同一 lane 的 global `Delta`、8-way TMMO、AuthView/ping-pong wire storage 和融合 MAC aggregation。
 
 ### 7.4 OTE/EQOTE
 
@@ -429,8 +453,19 @@ kMaliciousSender:
 
 - BandOKVS `1.03n` 改为向上取整；
 - public seed 改为 session-specific；
+- Baxos 按 `n/(8*thread_budget)` 选择 cache-sized、2 的幂 bin，默认约束在 `2^12..2^15`，并提供显式环境变量覆盖；
 - union 从弱 `high64 XOR low64` unordered hash 改为 sort/unique；
 - 测试检查改为排序 + binary search，避免恶意输入 hash flooding。
+
+### 7.6 checked APRR24 基础件的本轮修复
+
+- `F82t::FromTrits` 和 `F82t::Decode` 改为从全零对象开始构造，清除未初始化高位和非法 `11` coefficient 的来源；
+- generic Silent VOLE 的 receiver/sender 输出在调用前按 `count+1` 预分配；原实现把空 vector 传入 libOTe，checked 路径实际会得到空相关性；
+- 每批额外生成并牺牲最后一个 VOLE。它作为 uniform mask 遮住公开的随机线性组合，避免 correlation check 泄露以后会被 correction 到真实 committed data 的线性方程；
+- persistent VOLE session 记录已配置 capacity，后续相同或更小请求复用 Stationary/SoftSpoken 基础状态，同时每批仍消费 fresh expanded correlation；
+- 所有 coproto 接收缓冲区按精确 wire length 预分配，不再以空 vector 接收固定长度 frame；
+- 所有跨 `co_await` 的编码发送缓冲区改为命名 owner 后 move，避免临时 vector 在异步发送完成前析构；
+- 新增 `checked_f82t_vole_smoke`，连续运行 `1024` 和 `257` 两批以覆盖 capacity reuse，并验证 VOLE relation、固定 `Delta`、FCom commit、compressed zero check 与 authenticated opening。
 
 ## 8. `2^20` 实测结果
 
@@ -458,59 +493,72 @@ kMaliciousSender:
 命令：
 
 ```bash
-/usr/bin/time -v ./run_onemalpsu.sh sh_psu 20 20 1
+/usr/bin/time -v ./run_onemalpsu.sh --ote-backend=silent sh_psu 20 20 1
 ```
 
 结果：
 
 | 指标 | 值 |
 | --- | ---: |
-| sender protocol time | 8.377 s |
-| receiver protocol time | 8.554 s |
+| sender protocol time | 8.166 s |
+| receiver protocol time | 8.335 s |
 | total communication | 345.438 MB |
 | raw SSOPRF communication | 256.048 MB |
 | OKVS/link communication | 16.481 MB |
 | semi-honest PEQT communication | 32.886 MB |
-| value-only EQOTE time | 约 0.139 s |
+| value-only EQOTE time | 约 0.126 s |
 | value-only EQOTE communication | 40.024 MB |
-| maximum RSS | 565,772 KB |
+| maximum RSS | 570,628 KB |
 | union | 2,096,452，正确 |
 
-同一真实单线程口径下，旧 compression/default 路径 receiver 约 27.614 秒。Tungsten 后当前 receiver 为 8.554 秒，约为旧时间的 31.0%。
+同一真实单线程口径下，旧 compression/default 路径 receiver 约 27.614 秒。当前 Tungsten 路径 receiver 为 8.335 秒，约为旧时间的 30.2%。半诚实调用链和普通 GMW 后端没有被 active GMW 替换。
 
 ### 8.3 active `psu` 当前结果
 
 active GMW 第一版仍保留额外 shuffle sacrifice：
 
-| 指标 | 第一版 active | 当前 committed-choice AND | 变化 |
-| --- | ---: | ---: | ---: |
-| receiver time | 119.469 s | 39.632 s | -66.8% |
-| total communication | 516.027 MB | 417.433 MB | -19.1% |
-| PEQT communication | 172.832 MB | 74.238 MB | -57.0% |
-| final OTE time | 0.154 s | 0.156 s | 基本不变 |
-| final OTE communication | 48.589 MB | 48.589 MB | 不变 |
-| maximum RSS | 1,524,628 KB | 866,916 KB | -43.1% |
+| 指标 | 第一版 active | 先前 committed-choice AND | 本轮 persistent/TMMO | 第一版到本轮 |
+| --- | ---: | ---: | ---: | ---: |
+| receiver time | 119.469 s | 39.632 s | 37.592 s | -68.5% |
+| total communication | 516.027 MB | 417.433 MB | 401.418 MB | -22.2% |
+| PEQT communication | 172.832 MB | 74.238 MB | 58.223 MB | -66.3% |
+| final OTE time | 0.154 s | 0.156 s | 0.148 s | 基本不变 |
+| final OTE communication | 48.589 MB | 48.589 MB | 48.589 MB | 不变 |
+| maximum RSS | 1,524,628 KB | 866,916 KB | 841,764 KB | -44.8% |
 
 当前完整结果：
 
 | 指标 | sender | receiver |
 | --- | ---: | ---: |
-| total time | 39.135 s | 39.632 s |
-| total communication | 417.433 MB | 417.433 MB |
-| step 2 time | 38.215 s | 38.130 s |
-| step 2 communication | 346.767 MB | 346.767 MB |
+| total time | 37.114 s | 37.592 s |
+| total communication | 401.418 MB | 401.418 MB |
+| step 2 time | 36.180 s | 36.098 s |
+| step 2 communication | 330.752 MB | 330.752 MB |
 | raw SSOPRF communication | 256.048 MB | 256.048 MB |
 | OKVS/link communication | 16.481 MB | 16.481 MB |
-| authenticated PEQT communication | 74.238 MB | 74.238 MB |
-| outer OPRF time | 0.756 s | 0.863 s |
+| authenticated PEQT communication | 58.223 MB | 58.223 MB |
+| outer OPRF time | 0.780 s | 0.884 s |
 | outer OPRF communication | 22.077 MB | 22.077 MB |
-| final OTE time | 0.159 s | 0.156 s |
+| final OTE time | 0.150 s | 0.148 s |
 | final OTE communication | 48.589 MB | 48.589 MB |
 | union | - | 2,096,452，正确 |
 
-外层 wall time 40.06 秒，Maximum resident set size 866,916 KB，0 swaps。
+外层 wall time 37.98 秒，Maximum resident set size 841,764 KB，0 swaps。
 
-需要避免错误比较：早先约 28.8 秒的恶意命令数字用的是 raw APRR24 + 普通半诚实 GMW。当前约 39.6 秒包含 one-sided authenticated PEQT 的真实 choice binding/MAC 工作，但完整协议仍因 checked APRR24 未接入而标为 prototype。
+本轮还实测了 active batch `2^15=32768`：receiver 38.995 秒、总通信 395.680 MB、PEQT 52.485 MB、Maximum RSS 1,272,008 KB。它只比 `2^14` 少 5.738 MB PEQT 通信，却增加约 430 MB 峰值内存且没有时间收益，所以 `2^20` 默认仍保留 `2^14`。
+
+同一 `2^14` 配置下，`psu_eqote` 的 `2^20` canonical-share 路径也完整通过：receiver 37.624 秒、总通信 401.543 MB、active SSPEQT 58.348 MB、tuple EQOTE 0.144 秒、Maximum RSS 842,992 KB，union 为正确的 2,096,452。它和 open-to-P2 的 `psu` 成本基本一致，说明 root re-randomization 没有引入异常瓶颈。
+
+需要避免错误比较：早先约 28.8 秒的恶意命令数字用的是 raw APRR24 + 普通半诚实 GMW。当前约 37.6 秒包含 one-sided authenticated PEQT 的真实 choice binding、full-block TMMO 和逐层 MAC 工作，但完整协议仍因 checked APRR24 未接入而标为 prototype。
+
+### 8.4 当前瓶颈，按 `2^20` 实测排序
+
+| 路径 | 第一瓶颈 | 证据 | 第二瓶颈 | 非瓶颈 |
+| --- | --- | --- | --- | --- |
+| `sh_psu` | raw APRR24 + OKVS + semi-honest PEQT 的组合 Step 2 | receiver Step 2 为 8.057 s，占协议时间 96.7%；其中 raw SSOPRF 通信 256.048 MB，占总通信 74.1% | semi-honest PEQT 通信 32.886 MB | value-only EQOTE 约 0.126 s |
+| `psu` prototype | one-sided active PEQT 的 COT expansion、TMMO 和 MAC aggregation | active 与 semi-honest 的 Step 2 时间差约 28.04 s；PEQT 通信 58.223 MB | raw SSOPRF 仍占 256.048 MB，是通信最大项 | outer OPRF 0.884 s；final tuple OTE 0.148 s |
+
+通信最大项不等于 CPU 最大项：active 路径里 raw SSOPRF 仍传 256.048 MB，但新增时间主要来自 authenticated equality；final OTE 已经只有约 0.15 秒，不值得优先重写。`checked_aprr24/` 的新基础件目前没有进入 `psu`/`sh_psu` 调用链，因此不会解释这两组时间，也没有把半诚实分支拖慢。
 
 ## 9. checked APRR24 的精确现状
 
@@ -532,13 +580,16 @@ mUseMod2F4Ot = true
 
 本次没有引入 Rust。`checked_aprr24/` 已加入并通过同一 Bazel target 编译：
 
-- `f82t.*`：`GF(3^82)=GF(3)[X]/(X^82+2X^2+1)`，two-bitplane 内存表示，17-byte canonical wire encoding；
+- `f82t.*`：`GF(3^82)=GF(3)[X]/(X^82+2X^2+1)`，two-bitplane 内存表示，17-byte canonical wire encoding；field multiply 已删除每个 two-trit window 的 9-entry table 构造/扫描，改为 masked two-trit accumulation；
 - `f82t_context.h`：libOTe generic Silent VOLE 的 field adapter；
-- `active_vole.*`：Stationary Silent VOLE，默认 Tungsten，可选 ECC7/ExAcc7，并在扩展后做随机线性 field correlation check；
-- `packed_fcom.*`：packed F3 commitment，关系为 `tag=key+value*Delta`，支持 APRR24 A map、线性运算、批量 authenticated opening 和 zero check；
+- `active_vole.*`：Stationary Silent VOLE，默认 Tungsten，可选 ECC7/ExAcc7，并在扩展后做 masked random-linear field correlation check；新增 persistent receiver/sender session，sender session 内固定一个非零 `Delta`，已配置 capacity 与 SoftSpoken extender state 跨 commit 保留，但 expanded correlations 每批 fresh；
+- `packed_fcom.*`：packed F3 commitment，关系为 `tag=key+value*Delta`；新增 persistent prover/verifier session、move-in commit、原地 add/subtract/scale；APRR24 A map 改为 row-major contiguous traversal，并在同一 pass 同时处理 prover value/tag；
+- `CheckZero`：不再调用完整 vector opening。P2 在 residual 固定后发送 field challenge，P1 只返回 Horner compression 的 `(z,tau)` 两个 17-byte 元素，P2 检查 `z=0` 且 `tau=K+z*Delta`；因此一个 residual 的 zero-audit payload 从最多约 106 MiB 降为 34 bytes；
 - `aprr24_stages.h`：保留原 `G/A/B`，只在论文要求的 key multiplication 和 modulus conversion 两处提供 override。
 
-这些代码是 checked APRR24 的最小增量基础，不改变 `sh_psu` 的 raw 快路径。
+这些代码是 checked APRR24 的最小增量基础，不改变 `sh_psu` 的 raw 快路径。它们当前已进入同一 C++20/Bazel target，没有引入 Rust。
+
+本轮新增的独立 smoke 不是只验证编译。它实际暴露并修复了三类此前被未接入调用链掩盖的问题：libOTe 输出 vector 未预分配、`F82t` decode/construct 未零初始化、coproto 异步发送引用临时编码 vector。修复后连续 VOLE/FCom session 的相关式和 opening 均通过。
 
 ### 9.2 当前仍未闭合的连接
 
@@ -592,17 +643,34 @@ bazel build --config=one \
 
 最终构建成功。必须写 `--config=one`；只写 `bazel build` 会被顶层 `.bazelrc` 的 `--config=all` 扩展成大量无关 target。
 
+checked correlation 的独立运行验证：
+
+```bash
+cd /home/lgw/yacl
+bazel build --config=one //examples/onemalpsu:checked_f82t_vole_smoke
+./bazel-bin/examples/onemalpsu/checked_f82t_vole_smoke
+```
+
+期望输出：
+
+```text
+checked F82t VOLE/FCom persistent smoke passed
+```
+
 ### 10.2 当前验证矩阵
 
 | 场景 | 规模 | 结果 |
 | --- | ---: | --- |
-| `sh_psu`, Tungsten | `2^20` | 正确 union 2,096,452，8.554 s receiver |
-| `psu`, active GMW, Tungsten | `2^20` | 正确 union 2,096,452，39.632 s receiver |
+| `sh_psu`, Tungsten | `2^20` | 正确 union 2,096,452，8.335 s receiver，345.438 MB，570,628 KB max RSS |
+| `psu`, active GMW, Tungsten, batch `2^14` | `2^20` | 正确 union 2,096,452，37.592 s receiver，401.418 MB，841,764 KB max RSS |
+| `psu_eqote`, active GMW, Tungsten, batch `2^14` | `2^20` | 正确 union 2,096,452，37.624 s receiver，401.543 MB，842,992 KB max RSS |
+| `psu`, active GMW, Tungsten, batch `2^15` | `2^20` | 正确 union 2,096,452，38.995 s receiver，395.680 MB，1,272,008 KB max RSS；不选为默认 |
 | `psu_eqote`, active GMW | `2^16` | 正确 union 130,372，2.264 s receiver |
-| `psu_eqote`, active GMW | `2^10` | 正确 union 1,348 |
+| `psu_eqote`, persistent active GMW, forced multi-batch | `2^10` | 正确 union 1,348；验证同一 lane 连续 batch |
 | `psu`, active root opening | `2^10` | 正确 union 1,348 |
 | `sh_psu` with legal element 0 | 小规模 | validity marker 正确保留 0 |
 | KOS one-call path | 小规模 | 正确；extension 不再跨 batch 重启 |
+| checked F82t VOLE/FCom persistent smoke | `1024` 后接 `257` | 两批 relation 正确，session `Delta` 不变；commit、zero check、opening 通过 |
 
 最后执行：
 
@@ -624,19 +692,18 @@ git diff --check
 6. checked backend checks 完成后才允许发送 OKVS；
 7. 启用 `SecurityProfile::kMaliciousSender`。
 
-### P1：active GMW 继续优化
+### P1：active GMW 剩余瓶颈
 
-当前 active `2^20` 的主要时间仍是 1.9 亿级 malicious COT 和每个 `2^14` batch 的 setup。下一步是：
+persistent lane、同一 `Delta`、SoftSpoken state reuse、wire view、融合 MAC 和 `2^14/2^15` 实测已经完成。当前 active `2^20` 的主要 CPU 成本仍是约 1.92 亿个 malicious Stationary COT 的扩展/布局，以及约 1.28 亿次 GF(2^128) MAC 乘法。还能继续做但未在本轮扩大 diff 的项是：
 
-- persistent active PEQT session；
-- 一次 base setup，连续切片 authenticated material；
-- 降低 `std::vector<block>` 的多次 full-size allocation/copy；
-- 保持每 layer 单 frame + 单 aggregate MAC；
-- 重新评估 active batch `2^14..2^17` 的时间/RSS tradeoff。
+- 让 Silent COT 输出直接作为 flat `AuthStore` move 进 material arena，继续删除 `mA/mB` 分区复制；
+- 把 packed send/recv buffer 变成 lane-owned scratch，减少每层分配；
+- 评估 output correction 与下一层 eta opening 的安全顺序合并；
+- 增加 preprocessing / TMMO / MAC kernel 的独立计时器，而不是只看整个 PEQT 阶段。
 
 ### P2：工程项
 
-- Baxos bin-size microbenchmark；
+- Baxos cache-sized bin 选择已实现；仍需让 CLI 显式选择 Baxos 后再做 `2^12..2^15` microbenchmark；
 - AVX2 core 和 AVX-512 BandOKVS target 分离；
 - CPU feature 检查扩展到实际使用的 F/BW/VL/DQ；
 - 修复重复 symbol 后删除 `--allow-multiple-definition`；

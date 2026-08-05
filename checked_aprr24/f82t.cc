@@ -42,28 +42,6 @@ F82t MulX(const F82t& value) {
   return result;
 }
 
-std::array<F82t, 9> WindowTable(const F82t& constant) {
-  const F82t constant_x = MulX(constant);
-  std::array<F82t, 9> table{};
-  for (std::uint32_t high = 0; high < 3; ++high) {
-    for (std::uint32_t low = 0; low < 3; ++low) {
-      table[low + 3 * high] =
-          ScaleTrit(constant, low) + ScaleTrit(constant_x, high);
-    }
-  }
-  return table;
-}
-
-F82t SelectWindow(const std::array<F82t, 9>& table, std::uint32_t digit) {
-  F82t selected = F82t::Zero();
-  for (std::size_t candidate = 0; candidate < table.size(); ++candidate) {
-    const Plane mask = EqualMask(digit, static_cast<std::uint32_t>(candidate));
-    selected.msb |= table[candidate].msb & mask;
-    selected.lsb |= table[candidate].lsb & mask;
-  }
-  return selected;
-}
-
 std::uint32_t TritAt(const F82t& value, std::size_t index) {
   return static_cast<std::uint32_t>((value.lsb >> index) & 1) +
          2 * static_cast<std::uint32_t>((value.msb >> index) & 1);
@@ -87,7 +65,7 @@ F82t F82t::FromTrit(std::uint8_t trit) {
 
 std::optional<F82t> F82t::FromTrits(
     const std::array<std::uint8_t, kDegree>& trits) {
-  F82t result;
+  F82t result = Zero();
   for (std::size_t i = 0; i < trits.size(); ++i) {
     if (trits[i] > 2) {
       return std::nullopt;
@@ -133,10 +111,10 @@ F82t& F82t::operator*=(const F82t& rhs) {
   F82t result = Zero();
   F82t shifted = *this;
   for (std::size_t window = 0; window < 41; ++window) {
-    const std::uint32_t digit =
-        TritAt(rhs, 2 * window) + 3 * TritAt(rhs, 2 * window + 1);
-    result += SelectWindow(WindowTable(shifted), digit);
-    shifted = MulX(MulX(shifted));
+    const F82t shifted_x = MulX(shifted);
+    result += ScaleTrit(shifted, TritAt(rhs, 2 * window));
+    result += ScaleTrit(shifted_x, TritAt(rhs, 2 * window + 1));
+    shifted = MulX(shifted_x);
   }
   *this = result;
   return *this;
@@ -161,7 +139,7 @@ std::array<std::uint8_t, F82t::kWireBytes> F82t::Encode() const {
 
 std::optional<F82t> F82t::Decode(
     const std::array<std::uint8_t, kWireBytes>& bytes) {
-  F82t result;
+  F82t result = Zero();
   for (std::size_t group = 0; group < 16; ++group) {
     if (bytes[group] >= 243) {
       return std::nullopt;

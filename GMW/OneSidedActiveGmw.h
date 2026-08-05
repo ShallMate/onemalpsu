@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,26 @@ enum class EqualityOutputMode {
 struct EqualityResult {
   // Set on both parties for kXorShared. Set only on P2 for kOpenToP2.
   std::vector<uint8_t> bits;
+};
+
+// A persistent active-equality lane.  The socket, global MAC key and the
+// SoftSpoken base-OT state behind Stationary Silent COT are reused across
+// batches, while every expanded COT output remains fresh.
+class EqualitySession {
+ public:
+  EqualitySession(int rank, size_t num_threads, coproto::Socket& socket);
+  ~EqualitySession();
+
+  EqualitySession(const EqualitySession&) = delete;
+  EqualitySession& operator=(const EqualitySession&) = delete;
+
+  EqualityResult Run(const uint128_t* local_input, size_t item_count,
+                     size_t bit_width, EqualityOutputMode output_mode,
+                     uint64_t batch_id, const std::string& trace_label);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 // One-sided actively secure equality for a malicious P1 (rank 0) and an

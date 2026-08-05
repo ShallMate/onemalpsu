@@ -3,6 +3,7 @@
 #include <array>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 #include <libOTe/Vole/Silent/SilentVoleReceiver.h>
 #include <libOTe/Vole/Silent/SilentVoleSender.h>
@@ -13,17 +14,26 @@
 namespace examples::onemalpsu::checked_aprr24 {
 namespace {
 
+using SilentF82tReceiver =
+    osuCrypto::SilentVoleReceiver<F82t, F82t, F82tCoeffCtx>;
+using SilentF82tSender =
+    osuCrypto::SilentVoleSender<F82t, F82t, F82tCoeffCtx>;
+
 F82t SampleField(osuCrypto::PRNG& prng) {
   F82t value;
   F82tCoeffCtx{}.fromBlock(value, prng.get<osuCrypto::block>());
   return value;
 }
 
-F82t Compress(const std::vector<F82t>& values, const F82t& challenge) {
+F82t CompressPrefix(const std::vector<F82t>& values, std::size_t count,
+                    const F82t& challenge) {
+  if (values.size() < count) {
+    throw std::runtime_error("checked F82t VOLE compression overflow");
+  }
   const F82tMulConst multiply(challenge);
   F82t accumulator = F82t::Zero();
-  for (auto it = values.rbegin(); it != values.rend(); ++it) {
-    accumulator = multiply.Mul(accumulator) + *it;
+  for (std::size_t i = count; i != 0; --i) {
+    accumulator = multiply.Mul(accumulator) + values[i - 1];
   }
   return accumulator;
 }
@@ -56,21 +66,29 @@ std::pair<F82t, F82t> DecodePair(const std::vector<std::uint8_t>& payload) {
   return {*first, *second};
 }
 
-}  // namespace
-
-macoro::task<F82tVoleReceiverOutput> ReceiveCheckedF82tVole(
-    std::size_t count, osuCrypto::PRNG& prng, coproto::Socket& socket) {
+macoro::task<F82tVoleReceiverOutput> ReceiveCheckedF82tVoleWithState(
+    SilentF82tReceiver& receiver, std::size_t& configured_capacity,
+    std::size_t count,
+    osuCrypto::PRNG& prng, coproto::Socket& socket) {
   F82tVoleReceiverOutput output;
   if (count == 0) {
     co_return output;
   }
 
-  osuCrypto::SilentVoleReceiver<F82t, F82t, F82tCoeffCtx> receiver;
-  receiver.configure(count, osuCrypto::SilentSecType::SemiHonest,
-                     SilentCompressionCode(),
-                     osuCrypto::SilentBaseType::BaseExtend,
-                     osuCrypto::SdNoiseDistribution::Stationary, 128,
-                     F82tCoeffCtx{});
+  // The last VOLE is sacrificed.  It one-time-pads the random linear
+  // combination opened by the receiver, so the check does not disclose a
+  // linear equation in the correlations later corrected to committed data.
+  const std::size_t expanded_count = count + 1;
+  if (configured_capacity < expanded_count) {
+    receiver.configure(expanded_count, osuCrypto::SilentSecType::SemiHonest,
+                       SilentCompressionCode(),
+                       osuCrypto::SilentBaseType::BaseExtend,
+                       osuCrypto::SdNoiseDistribution::Stationary, 128,
+                       F82tCoeffCtx{});
+    configured_capacity = expanded_count;
+  }
+  output.value.resize(expanded_count);
+  output.tag.resize(expanded_count);
   co_await receiver.silentReceive(output.value, output.tag, prng, socket);
 
   osuCrypto::block challenge_seed;
@@ -80,28 +98,37 @@ macoro::task<F82tVoleReceiverOutput> ReceiveCheckedF82tVole(
   if (challenge.IsZero()) {
     challenge = F82t::One();
   }
-  const auto compressed_value = Compress(output.value, challenge);
-  const auto compressed_tag = Compress(output.tag, challenge);
-  co_await socket.send(EncodePair(compressed_value, compressed_tag));
+  const auto compressed_value =
+      CompressPrefix(output.value, count, challenge) + output.value[count];
+  const auto compressed_tag =
+      CompressPrefix(output.tag, count, challenge) + output.tag[count];
+  auto opening = EncodePair(compressed_value, compressed_tag);
+  co_await socket.send(std::move(opening));
+  output.value.resize(count);
+  output.tag.resize(count);
   co_return output;
 }
 
-macoro::task<F82tVoleSenderOutput> SendCheckedF82tVole(
-    std::size_t count, osuCrypto::PRNG& prng, coproto::Socket& socket) {
+macoro::task<F82tVoleSenderOutput> SendCheckedF82tVoleWithState(
+    SilentF82tSender& sender, std::size_t& configured_capacity,
+    const F82t& delta, std::size_t count,
+    osuCrypto::PRNG& prng, coproto::Socket& socket) {
   F82tVoleSenderOutput output;
+  output.delta = delta;
   if (count == 0) {
     co_return output;
   }
-  do {
-    output.delta = SampleField(prng);
-  } while (output.delta.IsZero());
 
-  osuCrypto::SilentVoleSender<F82t, F82t, F82tCoeffCtx> sender;
-  sender.configure(count, osuCrypto::SilentSecType::SemiHonest,
-                   SilentCompressionCode(),
-                   osuCrypto::SilentBaseType::BaseExtend,
-                   osuCrypto::SdNoiseDistribution::Stationary, 128,
-                   F82tCoeffCtx{});
+  const std::size_t expanded_count = count + 1;
+  if (configured_capacity < expanded_count) {
+    sender.configure(expanded_count, osuCrypto::SilentSecType::SemiHonest,
+                     SilentCompressionCode(),
+                     osuCrypto::SilentBaseType::BaseExtend,
+                     osuCrypto::SdNoiseDistribution::Stationary, 128,
+                     F82tCoeffCtx{});
+    configured_capacity = expanded_count;
+  }
+  output.key.resize(expanded_count);
   co_await sender.silentSend(output.delta, output.key, prng, socket);
 
   const auto challenge_seed = prng.get<osuCrypto::block>();
@@ -111,15 +138,87 @@ macoro::task<F82tVoleSenderOutput> SendCheckedF82tVole(
   if (challenge.IsZero()) {
     challenge = F82t::One();
   }
-  std::vector<std::uint8_t> opening;
+  std::vector<std::uint8_t> opening(2 * F82t::kWireBytes);
   co_await socket.recv(opening);
   const auto [compressed_value, compressed_tag] = DecodePair(opening);
-  const F82t expected =
-      Compress(output.key, challenge) + compressed_value * output.delta;
+  const F82t compressed_key =
+      CompressPrefix(output.key, count, challenge) + output.key[count];
+  const F82t expected = compressed_key + compressed_value * output.delta;
   if (expected != compressed_tag) {
     throw std::runtime_error("checked F82t VOLE correlation failed");
   }
+  output.key.resize(count);
   co_return output;
+}
+
+}  // namespace
+
+macoro::task<F82tVoleReceiverOutput> ReceiveCheckedF82tVole(
+    std::size_t count, osuCrypto::PRNG& prng, coproto::Socket& socket) {
+  SilentF82tReceiver receiver;
+  std::size_t configured_capacity = 0;
+  co_return co_await ReceiveCheckedF82tVoleWithState(
+      receiver, configured_capacity, count, prng, socket);
+}
+
+macoro::task<F82tVoleSenderOutput> SendCheckedF82tVole(
+    std::size_t count, osuCrypto::PRNG& prng, coproto::Socket& socket) {
+  F82t delta;
+  do {
+    delta = SampleField(prng);
+  } while (delta.IsZero());
+  SilentF82tSender sender;
+  std::size_t configured_capacity = 0;
+  co_return co_await SendCheckedF82tVoleWithState(
+      sender, configured_capacity, delta, count, prng, socket);
+}
+
+struct F82tVoleReceiverSession::Impl {
+  SilentF82tReceiver receiver;
+  std::size_t configured_capacity = 0;
+};
+
+F82tVoleReceiverSession::F82tVoleReceiverSession()
+    : impl_(std::make_unique<Impl>()) {}
+F82tVoleReceiverSession::~F82tVoleReceiverSession() = default;
+F82tVoleReceiverSession::F82tVoleReceiverSession(
+    F82tVoleReceiverSession&&) noexcept = default;
+F82tVoleReceiverSession& F82tVoleReceiverSession::operator=(
+    F82tVoleReceiverSession&&) noexcept = default;
+
+macoro::task<F82tVoleReceiverOutput> F82tVoleReceiverSession::Generate(
+    std::size_t count, osuCrypto::PRNG& prng, coproto::Socket& socket) {
+  co_return co_await ReceiveCheckedF82tVoleWithState(
+      impl_->receiver, impl_->configured_capacity, count, prng, socket);
+}
+
+struct F82tVoleSenderSession::Impl {
+  explicit Impl(osuCrypto::PRNG& prng) {
+    do {
+      delta = SampleField(prng);
+    } while (delta.IsZero());
+  }
+
+  F82t delta;
+  SilentF82tSender sender;
+  std::size_t configured_capacity = 0;
+};
+
+F82tVoleSenderSession::F82tVoleSenderSession(osuCrypto::PRNG& prng)
+    : impl_(std::make_unique<Impl>(prng)) {}
+F82tVoleSenderSession::~F82tVoleSenderSession() = default;
+F82tVoleSenderSession::F82tVoleSenderSession(
+    F82tVoleSenderSession&&) noexcept = default;
+F82tVoleSenderSession& F82tVoleSenderSession::operator=(
+    F82tVoleSenderSession&&) noexcept = default;
+
+const F82t& F82tVoleSenderSession::delta() const { return impl_->delta; }
+
+macoro::task<F82tVoleSenderOutput> F82tVoleSenderSession::Generate(
+    std::size_t count, osuCrypto::PRNG& prng, coproto::Socket& socket) {
+  co_return co_await SendCheckedF82tVoleWithState(
+      impl_->sender, impl_->configured_capacity, impl_->delta, count, prng,
+      socket);
 }
 
 }  // namespace examples::onemalpsu::checked_aprr24
