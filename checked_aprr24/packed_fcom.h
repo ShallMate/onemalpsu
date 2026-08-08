@@ -45,6 +45,8 @@ class PackedFComProverSession {
 class PackedFComVerifierSession {
  public:
   PackedFComVerifierSession(osuCrypto::PRNG& prng, coproto::Socket& socket);
+  PackedFComVerifierSession(osuCrypto::PRNG& prng, coproto::Socket& socket,
+                            const F82t& delta);
   ~PackedFComVerifierSession();
   PackedFComVerifierSession(PackedFComVerifierSession&&) noexcept;
   PackedFComVerifierSession& operator=(PackedFComVerifierSession&&) noexcept;

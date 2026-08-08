@@ -53,6 +53,7 @@ class F82tVoleReceiverSession {
 class F82tVoleSenderSession {
  public:
   explicit F82tVoleSenderSession(osuCrypto::PRNG& prng);
+  explicit F82tVoleSenderSession(const F82t& delta);
   ~F82tVoleSenderSession();
   F82tVoleSenderSession(F82tVoleSenderSession&&) noexcept;
   F82tVoleSenderSession& operator=(F82tVoleSenderSession&&) noexcept;

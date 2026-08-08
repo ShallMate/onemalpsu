@@ -26,7 +26,6 @@ constexpr size_t kDefaultReceiverSize = 1 << 12;
 constexpr size_t kDefaultPartyThreads = 1;
 constexpr size_t kDefaultIntersection = 700;
 constexpr size_t kSizeBits = sizeof(size_t) * 8;
-constexpr auto kOkvsBackend = examples::onemalpsu::OkvsBackend::kBandOkvs;
 constexpr char kRank0Address[] = "127.0.0.1:13001";
 constexpr char kRank1Address[] = "127.0.0.1:13002";
 constexpr char kSsoprfAddress[] = "127.0.0.1:13003";
@@ -55,6 +54,11 @@ struct DemoConfig {
   size_t intersection = kDefaultIntersection;
   examples::onemalpsu::OteBackend ote_backend =
       examples::onemalpsu::OteBackend::kSilent;
+  examples::onemalpsu::OkvsBackend okvs_backend =
+      examples::onemalpsu::OkvsBackend::kBaxos;
+  bool security_profile_explicit = false;
+  examples::onemalpsu::SecurityProfile security_profile =
+      examples::onemalpsu::SecurityProfile::kSemiHonest;
 };
 
 DemoConfig gConfig;
@@ -136,6 +140,39 @@ examples::onemalpsu::OteBackend ParseOteBackendValue(std::string value) {
   throw std::invalid_argument("invalid --ote-backend value: " + value);
 }
 
+examples::onemalpsu::OkvsBackend ParseOkvsBackendValue(std::string value) {
+  std::transform(value.begin(), value.end(), value.begin(),
+                 [](unsigned char ch) {
+                   return static_cast<char>(std::tolower(ch));
+                 });
+  if (value == "baxos" || value == "rr22") {
+    return examples::onemalpsu::OkvsBackend::kBaxos;
+  }
+  if (value == "bandokvs" || value == "bpsy23") {
+    return examples::onemalpsu::OkvsBackend::kBandOkvs;
+  }
+  throw std::invalid_argument("invalid --okvs-backend value: " + value);
+}
+
+examples::onemalpsu::SecurityProfile ParseSecurityProfileValue(
+    std::string value) {
+  std::transform(value.begin(), value.end(), value.begin(),
+                 [](unsigned char ch) {
+                   return static_cast<char>(std::tolower(ch));
+                 });
+  if (value == "semi-honest" || value == "semi_honest") {
+    return examples::onemalpsu::SecurityProfile::kSemiHonest;
+  }
+  if (value == "malicious-sender-prototype" ||
+      value == "malicious_sender_prototype") {
+    return examples::onemalpsu::SecurityProfile::kMaliciousSenderPrototype;
+  }
+  if (value == "malicious-sender" || value == "malicious_sender") {
+    return examples::onemalpsu::SecurityProfile::kMaliciousSender;
+  }
+  throw std::invalid_argument("invalid --security value: " + value);
+}
+
 size_t ParseSizeValue(const std::string& arg, const std::string& prefix) {
   const auto value = arg.substr(prefix.size());
   if (value.empty()) {
@@ -206,6 +243,28 @@ DemoConfig ParseDemoConfig(int argc, char** argv) {
         throw std::invalid_argument("missing value for --ote-backend");
       }
       config.ote_backend = ParseOteBackendValue(argv[++i]);
+      continue;
+    } else if (arg.rfind("--okvs-backend=", 0) == 0) {
+      config.okvs_backend = ParseOkvsBackendValue(
+          arg.substr(std::string("--okvs-backend=").size()));
+      continue;
+    } else if (arg == "--okvs-backend") {
+      if (i + 1 >= argc) {
+        throw std::invalid_argument("missing value for --okvs-backend");
+      }
+      config.okvs_backend = ParseOkvsBackendValue(argv[++i]);
+      continue;
+    } else if (arg.rfind("--security=", 0) == 0) {
+      config.security_profile = ParseSecurityProfileValue(
+          arg.substr(std::string("--security=").size()));
+      config.security_profile_explicit = true;
+      continue;
+    } else if (arg == "--security") {
+      if (i + 1 >= argc) {
+        throw std::invalid_argument("missing value for --security");
+      }
+      config.security_profile = ParseSecurityProfileValue(argv[++i]);
+      config.security_profile_explicit = true;
       continue;
     } else if (arg.rfind("--party-threads=", 0) == 0) {
       config.party_threads = ParseSizeValue(arg, "--party-threads=");
@@ -733,18 +792,28 @@ int main(int argc, char** argv) {
     auto ctx = CreateLinkContext(kRoleRank);
 
     examples::onemalpsu::ProtocolOptions options;
-    options.okvs_backend = kOkvsBackend;
+    options.okvs_backend = gConfig.okvs_backend;
     options.party_threads = gConfig.party_threads;
     options.ote_backend = gConfig.ote_backend;
-    if (protocol == DemoProtocol::kPsu ||
-        protocol == DemoProtocol::kPsuEqote) {
+    if (gConfig.security_profile_explicit) {
+      options.security_profile = gConfig.security_profile;
+    } else if (protocol == DemoProtocol::kPsu ||
+               protocol == DemoProtocol::kPsuEqote) {
       options.security_profile =
           examples::onemalpsu::SecurityProfile::kMaliciousSenderPrototype;
+    }
+    if (options.security_profile ==
+        examples::onemalpsu::SecurityProfile::kMaliciousSender) {
+      options.ssoprf_backend =
+          examples::onemalpsu::SsoprfBackend::kAprr24OneSidedChecked;
       options.peqt_backend =
           examples::onemalpsu::PeqtBackend::kOneSidedAuthenticatedGmw;
-    } else {
-      options.security_profile =
-          examples::onemalpsu::SecurityProfile::kSemiHonest;
+    } else if (options.security_profile ==
+               examples::onemalpsu::SecurityProfile::kMaliciousSenderPrototype) {
+      options.ssoprf_backend =
+          examples::onemalpsu::SsoprfBackend::kAprr24Raw;
+      options.peqt_backend =
+          examples::onemalpsu::PeqtBackend::kOneSidedAuthenticatedGmw;
     }
     options.ssoprf_address = kSsoprfAddress;
     options.oprf_address = kOprfAddress;
@@ -758,6 +827,9 @@ int main(int argc, char** argv) {
               << ", receiver_size=" << gConfig.receiver_size
               << ", intersection=" << gConfig.intersection
               << ", party_threads=" << gConfig.party_threads
+              << ", okvs_backend="
+              << examples::onemalpsu::OkvsBackendName(
+                     gConfig.okvs_backend)
               << ", security_profile="
               << examples::onemalpsu::SecurityProfileName(
                      options.security_profile)

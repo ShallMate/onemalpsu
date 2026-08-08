@@ -87,9 +87,9 @@ macoro::task<F82tVoleReceiverOutput> ReceiveCheckedF82tVoleWithState(
                        F82tCoeffCtx{});
     configured_capacity = expanded_count;
   }
-  output.value.resize(expanded_count);
-  output.tag.resize(expanded_count);
-  co_await receiver.silentReceive(output.value, output.tag, prng, socket);
+  co_await receiver.silentReceiveInplace(expanded_count, prng, socket);
+  output.value = std::move(receiver.mC);
+  output.tag = std::move(receiver.mA);
 
   osuCrypto::block challenge_seed;
   co_await socket.recv(challenge_seed);
@@ -128,8 +128,9 @@ macoro::task<F82tVoleSenderOutput> SendCheckedF82tVoleWithState(
                      F82tCoeffCtx{});
     configured_capacity = expanded_count;
   }
-  output.key.resize(expanded_count);
-  co_await sender.silentSend(output.delta, output.key, prng, socket);
+  co_await sender.silentSendInplace(output.delta, expanded_count, prng,
+                                    socket);
+  output.key = std::move(sender.mB);
 
   const auto challenge_seed = prng.get<osuCrypto::block>();
   co_await socket.send(challenge_seed);
@@ -199,6 +200,12 @@ struct F82tVoleSenderSession::Impl {
     } while (delta.IsZero());
   }
 
+  explicit Impl(const F82t& session_delta) : delta(session_delta) {
+    if (delta.IsZero()) {
+      throw std::runtime_error("checked F82t VOLE delta must be nonzero");
+    }
+  }
+
   F82t delta;
   SilentF82tSender sender;
   std::size_t configured_capacity = 0;
@@ -206,6 +213,8 @@ struct F82tVoleSenderSession::Impl {
 
 F82tVoleSenderSession::F82tVoleSenderSession(osuCrypto::PRNG& prng)
     : impl_(std::make_unique<Impl>(prng)) {}
+F82tVoleSenderSession::F82tVoleSenderSession(const F82t& delta)
+    : impl_(std::make_unique<Impl>(delta)) {}
 F82tVoleSenderSession::~F82tVoleSenderSession() = default;
 F82tVoleSenderSession::F82tVoleSenderSession(
     F82tVoleSenderSession&&) noexcept = default;

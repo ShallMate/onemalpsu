@@ -14,6 +14,7 @@
 #include <cryptoTools/Crypto/AES.h>
 
 #include "examples/onemalpsu/checked_aprr24/f82t.h"
+#include "examples/onemalpsu/checked_aprr24/f3.h"
 
 namespace examples::onemalpsu::checked_aprr24 {
 
@@ -36,7 +37,16 @@ struct F82tCoeffCtx {
 
   template <typename R, typename F1, typename F2>
   void mul(R&& ret, F1&& lhs, F2&& rhs) const {
-    ret = lhs * rhs;
+    using L = std::remove_cvref_t<F1>;
+    using T = std::remove_cvref_t<F2>;
+    if constexpr (std::is_same_v<L, F82t> && std::is_same_v<T, F3>) {
+      ret = lhs * F82t::FromTrit(rhs.value);
+    } else if constexpr (std::is_same_v<L, F3> &&
+                         std::is_same_v<T, F82t>) {
+      ret = F82t::FromTrit(lhs.value) * rhs;
+    } else {
+      ret = lhs * rhs;
+    }
   }
 
   template <typename F>
@@ -46,18 +56,28 @@ struct F82tCoeffCtx {
 
   template <typename F>
   bool isField() const {
-    return std::is_same_v<F, F82t>;
+    return std::is_same_v<F, F82t> || std::is_same_v<F, F3>;
   }
 
   template <typename F>
   void mulConst(F& ret, const F& value) const {
-    ret = value;
+    // Tungsten applies the same public non-zero F3 coefficient to both sides
+    // of the VOLE relation.  Two is the only non-trivial choice in F3.
+    if constexpr (std::is_same_v<F, F82t>) {
+      ret = value * F82t::FromTrit(2);
+    } else if constexpr (std::is_same_v<F, F3>) {
+      ret = value * F3{2};
+    } else {
+      ret = value;
+    }
   }
 
   template <typename F>
   std::uint64_t bitSize() const {
     if constexpr (std::is_same_v<F, F82t>) {
       return 2 * F82t::kDegree;
+    } else if constexpr (std::is_same_v<F, F3>) {
+      return 2;
     }
     return sizeof(F) * 8;
   }
@@ -71,6 +91,11 @@ struct F82tCoeffCtx {
         bits[F82t::kDegree + i] =
             static_cast<bool>((value.msb >> i) & 1);
       }
+      return bits;
+    } else if constexpr (std::is_same_v<F, F3>) {
+      oc::BitVector bits(2);
+      bits[0] = static_cast<bool>(value.value & 1U);
+      bits[1] = static_cast<bool>((value.value >> 1) & 1U);
       return bits;
     } else {
       return oc::BitVector(
@@ -104,6 +129,17 @@ struct F82tCoeffCtx {
         throw std::runtime_error("F82t rejection sampler exhausted");
       }
       ret = *F82t::FromTrits(trits);
+    } else if constexpr (std::is_same_v<F, F3>) {
+      const auto* bytes = reinterpret_cast<const std::uint8_t*>(&seed);
+      for (std::size_t i = 0; i < sizeof(seed); ++i) {
+        if (bytes[i] < 255) {
+          ret = F3{static_cast<std::uint8_t>(bytes[i] % 3)};
+          return;
+        }
+      }
+      // All 16 bytes being 255 has probability 2^-128.  Avoid biased
+      // reduction and make this cryptographic failure explicit.
+      throw std::runtime_error("F3 rejection sampler exhausted");
     } else {
       static_assert(std::is_trivially_copyable_v<F>);
       std::memcpy(&ret, &seed, std::min(sizeof(F), sizeof(seed)));
@@ -118,6 +154,8 @@ struct F82tCoeffCtx {
       const auto mask128 =
           (static_cast<F82t::Plane>(mask64) << 64) | mask64;
       ret = F82t{value.msb & mask128, value.lsb & mask128};
+    } else if constexpr (std::is_same_v<F, F3>) {
+      ret = (mask_value.get<std::uint8_t>(0) & 1U) ? value : F3::Zero();
     } else if constexpr (sizeof(F) <= sizeof(oc::block)) {
       ret = value & mask_value.get<F>(0);
     }
@@ -134,6 +172,11 @@ struct F82tCoeffCtx {
       ret = coefficient == 1
                 ? F82t{0, F82t::Plane{1} << position}
                 : F82t{F82t::Plane{1} << position, 0};
+    } else if constexpr (std::is_same_v<F, F3>) {
+      if (power >= 2) {
+        throw std::runtime_error("bad F3 binary basis position");
+      }
+      ret = power == 0 ? F3{1} : F3{2};
     } else {
       ret = F{1} << power;
     }
@@ -186,12 +229,26 @@ struct F82tCoeffCtx {
 
   template <typename Iter>
   void zero(Iter begin, Iter end) const {
-    std::fill(begin, end, F82t::Zero());
+    using F = std::remove_cvref_t<decltype(*begin)>;
+    if constexpr (std::is_same_v<F, F82t>) {
+      std::fill(begin, end, F82t::Zero());
+    } else if constexpr (std::is_same_v<F, F3>) {
+      std::fill(begin, end, F3::Zero());
+    } else {
+      std::fill(begin, end, F{});
+    }
   }
 
   template <typename Iter>
   void one(Iter begin, Iter end) const {
-    std::fill(begin, end, F82t::One());
+    using F = std::remove_cvref_t<decltype(*begin)>;
+    if constexpr (std::is_same_v<F, F82t>) {
+      std::fill(begin, end, F82t::One());
+    } else if constexpr (std::is_same_v<F, F3>) {
+      std::fill(begin, end, F3::One());
+    } else {
+      std::fill(begin, end, F{1});
+    }
   }
 
   template <typename F>
@@ -205,6 +262,8 @@ struct F82tCoeffCtx {
                << static_cast<int>(*it);
       }
       return stream.str();
+    } else if constexpr (std::is_same_v<F, F3>) {
+      return std::to_string(value.value);
     } else {
       std::ostringstream stream;
       stream << value;

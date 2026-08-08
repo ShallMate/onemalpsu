@@ -175,6 +175,10 @@ struct PackedFComVerifierSession::Impl {
   Impl(osuCrypto::PRNG& session_prng, coproto::Socket& session_socket)
       : prng(session_prng), socket(session_socket), vole(session_prng) {}
 
+  Impl(osuCrypto::PRNG& session_prng, coproto::Socket& session_socket,
+       const F82t& session_delta)
+      : prng(session_prng), socket(session_socket), vole(session_delta) {}
+
   osuCrypto::PRNG& prng;
   coproto::Socket& socket;
   F82tVoleSenderSession vole;
@@ -183,6 +187,9 @@ struct PackedFComVerifierSession::Impl {
 PackedFComVerifierSession::PackedFComVerifierSession(
     osuCrypto::PRNG& prng, coproto::Socket& socket)
     : impl_(std::make_unique<Impl>(prng, socket)) {}
+PackedFComVerifierSession::PackedFComVerifierSession(
+    osuCrypto::PRNG& prng, coproto::Socket& socket, const F82t& delta)
+    : impl_(std::make_unique<Impl>(prng, socket, delta)) {}
 PackedFComVerifierSession::~PackedFComVerifierSession() = default;
 PackedFComVerifierSession::PackedFComVerifierSession(
     PackedFComVerifierSession&&) noexcept = default;

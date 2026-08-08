@@ -1,10 +1,266 @@
 # OneMalPSU 当前实现、OT/编码与优化现状
 
-更新时间：2026-08-05
+更新时间：2026-08-08
 工作目录：`/home/lgw/yacl/examples/onemalpsu`
 论文：`paper.md`
 仓库父提交：`3c2fec8915f44b331ecc7fbca06b92e7f0865be1`
 本文描述：该提交之上的本轮实现与实测结果
+
+## 0. 2026-08-08 checked APRR24 最小增量的当前状态
+
+### 0.1 先给不会误解的结论
+
+本轮没有删除、替换或绕过半诚实分支。`sh_psu` 仍然使用原 raw
+APRR24 SSOPRF、semi-honest GMW 和原半诚实 EQOTE；本节新增的文件只被
+`checked_aprr24` smoke target 和未来的
+`SsoprfBackend::kAprr24OneSidedChecked` 使用。
+
+正式 `SecurityProfile::kMaliciousSender` 目前仍然 fail closed。原因不是
+active GMW 没有实现，也不再是缺少一个可运行的 `F2/F3` consistency
+primitive。本轮已经实现并实测了恶意 P1 方向的 Stationary OT-dBit、F64
+arithmetic FCom、40 个 sacrifice 和 `B=5` bucket consistency。尚未完成的是把
+该 primitive 接入 SecureJoin APRR24 evaluator 的两个 hook，并把第二个 hook
+与现有 physical F4 choice state 绑定。
+
+当前代码没有把 raw APRR24、普通 Silent OT 或一个本地 hash check 冒充成
+完整 checked SSOPRF，也没有取消 `NormalizeOptions` 中的 fail-closed。
+
+### 0.2 本轮实际增加的最小 primitive
+
+新增：
+
+```text
+checked_aprr24/stationary_dbit.h
+checked_aprr24/stationary_dbit.cc
+```
+
+它使用一次持久的 malicious Stationary Silent COT，并按 ABHNS OT-dBit
+orientation rule 从同一 COT seeds 导出二进制和三进制加法份额。默认
+compression code 仍由 `silent_code.h` 选择，即默认 Tungsten，也可显式切换
+ECC7/ExAcc7。
+
+对每个保留坐标，输出满足：
+
+```text
+P1.bit XOR P2.bit = P1.trit + P2.trit mod 3, result in {0,1}
+P1.bit_tag = P2.bit_key XOR P1.bit * Delta
+```
+
+候选坐标以概率 `2/3` 保留。实现没有使用固定 `2x` 候选池，而是使用：
+
+```text
+ceil(1.5 * count) + 12 * sqrt(count) + 128
+```
+
+因此目标规模上候选浪费接近理论下限 `1.5x`。discard bitmap 只依赖 sender
+两条随机 seed 的 F3 hash 是否相等，与 receiver choice 无关。
+
+本机同进程 LocalAsyncSocket 的实测为：
+
+| primitive | 输出数 | 时间 |
+| --- | ---: | ---: |
+| malicious Stationary OT-dBit | 32,768 | 0.0184 s |
+| malicious Stationary OT-dBit | 1,048,576 | 0.2688 s |
+
+smoke 同时检查 F2 reconstruction、F3 reconstruction 和全局 COT MAC
+relation。其输出现在由下一节的 arithmetic FCom consistency compiler 继续
+认证，不再停留在未认证的 F3 share。
+
+### 0.3 新增的 F64/AVX-512 packed F2/F3 consistency
+
+新增：
+
+```text
+checked_aprr24/f64t.h/.cc
+checked_aprr24/f64t_context.h
+checked_aprr24/f3_fcom.h/.cc
+checked_aprr24/f2_f3_consistency.h/.cc
+```
+
+校验域改为：
+
+```text
+GF(3^64) = GF(3)[X] / (X^64 + X^3 + 2)
+```
+
+这里遵循论文的统计安全参数 `lambda=40`，没有把它错误地当成 128-bit
+统计安全。域大小为：
+
+```text
+64 * log2(3) = 101.44 bits
+```
+
+即使对 polynomial residual checks 取保守的 `2^31` 总次数联合界，
+失败概率仍不超过约 `2^-70.4`，高于论文要求的 40 bit。
+
+具体实现包含：
+
+1. `SilentVole<F64t,F3>` 直接生成 base-field random FCom；
+2. 任意 F3 输入的 correction 使用 radix-3 packing，每 5 个 trit 只发送 1
+   byte，即平均 0.2 byte/trit；
+3. Silent VOLE extension 后保留一个独立 VOLE 作 one-time-padded random
+   polynomial sacrifice，挑战在相关性固定后由 P2 发送；
+4. field element 使用两个 `uint64_t` bit-plane；
+5. fixed-field multiplication 的 8 个独立实例使用 AVX-512 批处理，且没有
+   secret-indexed table；
+6. polynomial MAC compression 按指数模 8 分流，再用 AVX-512 同时执行 8
+   条 Horner chain；
+7. F64 标量乘法、fixed multiplication、AVX-512 batch multiplication和
+   13-byte canonical encoding 均与独立 schoolbook polynomial reference
+   做随机差分检查。
+
+完整 consistency 使用 `B=5,C=40`：
+
+```text
+m = 5 * output_count + 40
+```
+
+P2 在 F2/F3 commitments 固定后才发送随机 permutation。40 个 candidate
+同时打开 F2/F3 shares 与各自 MAC。每个剩余 bucket 打开四个 F2 difference，
+并检查对应的 F3 affine residual：
+
+```text
+c = b_j XOR b_0
+c=0: r = t_j - t_0
+c=1: r = t_j + t_0 - 1
+```
+
+F2 difference 不发送逐坐标 128-bit tag。实现从挑战 seed 为每个 opening
+生成一个 128-bit binary coefficient column，形成 128 条随机线性 MAC 方程，
+每个 chunk 只发送 128 个 aggregate block，即 2 KiB。F3 的全部 bucket
+residual 使用一次 GF(3^64) polynomial MAC check，每个 chunk 的最终 opening
+只有 26 bytes。
+
+同机、单进程 `LocalAsyncSocket`、`-O3 -march=native`、单 consistency session
+的结果为：
+
+| 实现 | 输出 dBits | candidates | 时间 |
+| --- | ---: | ---: | ---: |
+| 旧 F82、逐元素直接 B=5 reference | 32,768 | 163,880 | 1.9826 s |
+| 新 F64/AVX-512 packed consistency | 32,768 | 163,880 | 0.3404 s |
+| 新 F64/AVX-512 packed consistency | 32,768 | 163,880 | 0.3273 s |
+| 新 F64/AVX-512 packed consistency | 32,768 | 163,880 | 0.3335 s |
+
+三次中位数为 0.3335 秒，相对旧 reference 为约 5.94 倍加速。进一步在同一
+session 和同一 Delta 下连续执行 32 个 `2^15` chunk，等价输出 `2^20`
+dBits；包含随后其他 smoke 的完整进程 wall time 为 9.96 秒，峰值 RSS 为
+71,832 KiB。第一个 chunk 为 0.334 秒，后续 chunk 主要稳定在
+0.292--0.304 秒。
+
+这一结果只说明 consistency primitive 已经达到可流式使用的实现状态。它还
+没有改变 raw/semi-honest APRR24，也没有解除 formal malicious profile 的
+fail-closed；正式接线仍需要把输出映射到 APRR24 的 random-input 和 committed
+choice 两个 state。
+
+### 0.4 已验证但没有接入正式路径的 reference modulus conversion
+
+下面这些文件构成正确性 reference：
+
+```text
+checked_aprr24/f3.h
+checked_aprr24/packed_f3_matrix.h/.cc
+checked_aprr24/subfield_vole.h/.cc
+checked_aprr24/checked_mod3_ot.h/.cc
+```
+
+reference 路径实现了：
+
+1. P1 获得 authenticated random `rho in F3`；
+2. `eta=u1-rho` 的 authenticated opening；
+3. 真实 physical 1-out-of-3 random OT；
+4. sender table rotation；
+5. `v1 XOR v2 = mu(u1+u2)` 的逐坐标关系。
+
+它使用 malicious Stationary Silent COT 产生 selected seed，并为每个坐标发送
+一个 17-byte F82t correction，把 COT correlation 映射到统一 arithmetic MAC
+domain。该做法关系正确，但通信和时间都不是 `n=2^20` 可接受的实现。
+
+实测 APRR24 一个 `2^15` item batch 的 modulus conversion 有：
+
+```text
+rows       = 256
+items      = 32,768
+coordinates = 8,388,608
+time       = 24.4082 s
+max RSS    = 143,284 KiB
+```
+
+完整 `n=2^20` 有 32 个这样的 batch，仅这一阶段的线性外推已经约 781 秒；
+17 byte/coordinate correction 更会产生数 GiB 通信。因此它只保留为代数关系和
+篡改检查的 reference，不能作为论文性能实现，也没有解除正式 profile 的
+fail-closed。
+
+### 0.5 旧逐元素 reference 与当前实现的差别
+
+旧 reference 对每个 prime-field trit 都使用完整 F82 FCom，32,768 个输出需要
+1.9826 秒、峰值 RSS 115,644 KiB。当前版本没有改变 `B=5,C=40` 的代数和
+cut-and-choose 安全语义；它替换的是 field、correction encoding、F2 opening
+verification 和 polynomial compression hot path。因此 5.94 倍加速不是通过
+减少 sacrifice、bucket size 或统计参数得到的。
+
+当前 candidate/output 比仍为 5。`7 -> 4` code consistency 可以把该比率降为
+1.75，但需要完整的 authenticated multiplication/Quicksilver bitness 与 XOR
+polynomial check；当前代码没有省略这些步骤后假装实现 code consistency。
+
+### 0.6 F82t、F64t 和“84/64”的准确说明
+
+旧 PackedFCom 和 checked modulus-conversion reference 仍使用 `F3^82`，不是
+84 bit。`82` 来自：
+
+```text
+82 * log2(3) = 129.97 bits
+```
+
+这样最大的 `512 * 2^20` residual 做一次随机多项式压缩后，域大小扣除
+`log2(L)` 仍约有 107 bit soundness。它明显高于论文的 40-bit statistical
+target，也接近 128-bit authentication target。
+
+新的 F2/F3 consistency 正式使用 `F3^64`：
+
+```text
+64 * log2(3) = 101.44 bits
+```
+
+此前只替换 field、仍走逐坐标 extension-field reference 时，F64t 为
+18.0263 秒，F82t 为 24.4082 秒，只减少约 26%。当前实现同时加入 base-field
+F3 VOLE、5-trit correction packing 和 AVX-512 eight-way compression，所以在
+完整 B=5 consistency 上得到约 5.94 倍，而不是把以前的 26% field-only 结果
+误写成最终结果。
+
+PEQT 比较宽度与这里无关。当前 `n=2^20, lambda=40` 的 PEQT width 是 62，
+不是 82、84，也不是旧公式得到的 80：
+
+```text
+w_eq = lambda + ceil(log2(n)) + 2 = 62
+```
+
+### 0.7 正式最小增量还必须完成什么
+
+不改变 APRR24 主体的最小正式接线仍然只有两个 hook：
+
+```text
+aprr24_stages.h::input_correlation
+aprr24_stages.h::modulus_conversion
+```
+
+当前 packed cross-characteristic consistency session 已经存在。两个 hook
+仍需完成的具体接线是：
+
+1. input hook：authenticated omega、`h=G(omega)`、role-OT selected-message
+   audit、delta correction，并把 arithmetic authentication state 传到 A map；
+2. modulus hook：复用 SecureJoin 已有 F4BitOt correlation，绑定 physical
+   choice 与 authenticated F3 rho，处理 choice 3/range，并验证 eta opening；
+3. 两个 audit 都必须在 OKVS 发送前结束；
+4. session 必须按 `2^15` item chunk 流式处理，不能保存完整 `n=2^20`
+   中间 tags；
+5. raw APRR24 函数和半诚实调用保持原样，只有 checked backend 构造这些
+   sessions。
+
+也就是说，后续工作应直接把当前 consistency session 接到 random-input hook，
+并暴露/复用 SecureJoin F4BitOt 的未压缩 choice-authentication state接入第二个
+hook；不能再走“每 trit 一个 F82t correction/VOLE”的路线。若后续要把
+candidate/output 比从 5 进一步降到 1.75，才需要完整实现 `7 -> 4`
+code-based consistency 及其 authenticated multiplication checks。
 
 ## 1. 结论先写清楚
 
