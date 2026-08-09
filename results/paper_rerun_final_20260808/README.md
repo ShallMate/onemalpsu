@@ -6,8 +6,8 @@ points rerun on 2026-08-08--09.
 ## Matrix status
 
 ```text
-time points          192 / 192
-protocol executions  576 / 576
+time points          210 / 210
+protocol executions  630 / 630
 communication items   52 / 52
 failures                0
 ```
@@ -35,12 +35,12 @@ network isolation           namespace + tc
 
 Table 2 contains Figure 13 and Figure 14 with both RR22/Baxos and
 BPSY23/BandOKVS. Table 3 contains Figure 19 with both OKVS backends. Figure 15
-uses Figure 14/RR22 for malicious-sender PSU and Figure 19/RR22 for
-semi-honest PSU. Table 8 uses RR22.
+uses Figure 13/RR22 and Figure 14/RR22 for malicious-sender PSU, and Figure
+19/RR22 for semi-honest PSU. Table 8 uses RR22.
 
 ## Validation
 
-The final audit checked all 192 CSV rows and all 576 local trial logs:
+The final audit checked all 210 CSV rows and all 630 local trial logs:
 
 - CSV rows and `.completed.tsv` identifiers match one-to-one;
 - each trial has exactly one successful sender and receiver completion;

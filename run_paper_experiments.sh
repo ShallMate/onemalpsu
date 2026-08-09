@@ -215,7 +215,8 @@ if [[ "${dry_run}" -eq 0 ]]; then
       echo "tc_version=$(tc -V 2>/dev/null || true)"
       echo "cpu=$(lscpu 2>/dev/null | awk -F: '/Model name/{sub(/^[ \t]+/,"",$2); print $2; exit}')"
       echo "memory_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
-      echo "figure15_malicious=Figure14/psu_eqote/RR22/Baxos"
+      echo "figure15_malicious_figure13=Figure13/psu/RR22/Baxos"
+      echo "figure15_malicious_figure14=Figure14/psu_eqote/RR22/Baxos"
       echo "figure15_semi_honest=Figure19/sh_psu/RR22/Baxos"
       echo "table8_okvs=RR22/Baxos"
     } > "${output_dir}/environment.txt"
@@ -396,7 +397,7 @@ if group_selected table3; then
   run_table_profiles table3 Table3 Figure19 sh_psu semi-honest BPSY23 bandokvs "${table_sizes[@]}"
 fi
 if group_selected figure15; then
-  for mapping in 'malicious-sender:Figure14:psu_eqote' 'semi-honest:Figure19:sh_psu'; do
+  for mapping in 'malicious-sender:Figure13:psu' 'malicious-sender:Figure14:psu_eqote' 'semi-honest:Figure19:sh_psu'; do
     IFS=: read -r security variant protocol <<< "${mapping}"
     for value in 10 20 40 80 160 320; do
       run_point figure15 Figure15 "${variant}" "${protocol}" "${security}" RR22 baxos 20 wan rtt "${value}" 200 "${value}" 0
@@ -421,8 +422,8 @@ fi
 cleanup_qdisc
 echo "time_points=${point_count} communication_items=${communication_item_count} executions=${execution_count} failures=${failure_count} output_dir=${output_dir}"
 if [[ "${groups_csv}" == "all" && -z "${sizes_override}" && "${profiles_csv}" == "lan,wan200,wan100" ]]; then
-  if [[ "${point_count}" -ne 192 ]]; then echo "internal matrix error: expected 192 time points" >&2; exit 1; fi
-  if [[ "${execution_count}" -ne $((192 * runs)) ]]; then echo "internal matrix error: execution count mismatch" >&2; exit 1; fi
+  if [[ "${point_count}" -ne 210 ]]; then echo "internal matrix error: expected 210 time points" >&2; exit 1; fi
+  if [[ "${execution_count}" -ne $((210 * runs)) ]]; then echo "internal matrix error: execution count mismatch" >&2; exit 1; fi
   if [[ "${communication_item_count}" -ne 52 ]]; then echo "internal matrix error: expected 52 communication items" >&2; exit 1; fi
 fi
 if [[ "${failure_count}" -ne 0 ]]; then exit 1; fi
