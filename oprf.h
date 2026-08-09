@@ -23,6 +23,8 @@
 
 namespace examples::onemalpsu::oprf {
 
+using OkvsBackend = volePSI::RsOprfOkvsBackend;
+
 namespace {
 
 inline void OprfDebugLog(const std::string& message) {
@@ -175,7 +177,9 @@ struct SenderState {
 
 inline ReceiverResult RunReceiverRole(const std::vector<uint128_t>& inputs,
                                       const std::string& address,
-                                      bool server = false) {
+                                      bool server = false,
+                                      OkvsBackend okvs_backend =
+                                          OkvsBackend::Rr22Baxos) {
   ReceiverResult result;
   result.outputs.assign(inputs.size(), 0);
   if (inputs.empty()) {
@@ -188,6 +192,7 @@ inline ReceiverResult RunReceiverRole(const std::vector<uint128_t>& inputs,
   oc::PRNG prng(U128ToBlock(yacl::crypto::FastRandU128()));
   volePSI::RsOprfReceiver receiver;
   receiver.mMalicious = true;
+  receiver.mOkvsBackend = okvs_backend;
 
   {
     std::ostringstream oss;
@@ -221,7 +226,9 @@ inline ReceiverResult RunReceiverRole(const std::vector<uint128_t>& inputs,
 inline SenderState RunSenderRole(size_t receiver_input_count,
                                  const std::vector<uint128_t>& eval_inputs,
                                  const std::string& address,
-                                 bool server = true) {
+                                 bool server = true,
+                                 OkvsBackend okvs_backend =
+                                     OkvsBackend::Rr22Baxos) {
   SenderState result;
   result.sender = std::make_unique<volePSI::RsOprfSender>();
   result.outputs.assign(eval_inputs.size(), 0);
@@ -232,6 +239,7 @@ inline SenderState RunSenderRole(size_t receiver_input_count,
   auto sock = ConnectOprfSocket(address, server);
   oc::PRNG prng(U128ToBlock(yacl::crypto::FastRandU128()));
   result.sender->mMalicious = true;
+  result.sender->mOkvsBackend = okvs_backend;
 
   {
     std::ostringstream oss;

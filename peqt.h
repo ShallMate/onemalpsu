@@ -312,6 +312,93 @@ inline void EqU128BatchGmw(int rank, const uint128_t* my_vec, size_t n,
   }
 }
 
+inline std::vector<uint8_t> EqU128Vec2PCSingleSession(
+    int rank, const std::vector<uint128_t>& my_vec, size_t bit_width,
+    size_t batch_items, size_t gmw_threads, const std::string& tag_prefix) {
+  const size_t n = my_vec.size();
+  auto cir = volePSI::isZeroCircuit(bit_width);
+
+  size_t total_triple_blocks = 0;
+  for (size_t offset = 0; offset < n; offset += batch_items) {
+    const size_t batch_n = std::min(batch_items, n - offset);
+    total_triple_blocks +=
+        oc::divCeil(batch_n, static_cast<size_t>(128)) *
+        cir.mNonlinearGateCount;
+  }
+
+  const std::string address = MakePeqtBatchAddress(0);
+  auto socket = ConnectPeqtSocket(address, rank == 1);
+  const uint128_t pool_seed_u128 = yacl::crypto::FastRandU128();
+  const oc::block pool_seed(static_cast<uint64_t>(pool_seed_u128),
+                            static_cast<uint64_t>(pool_seed_u128 >> 64));
+  oc::PRNG pool_prng(pool_seed);
+  volePSI::SilentTripleGen triple_pool;
+  triple_pool.init(total_triple_blocks * 2 * 128, GmwTripleBatchSize(),
+                   gmw_threads,
+                   rank == 1 ? volePSI::Mode::Receiver
+                             : volePSI::Mode::Sender,
+                   pool_prng.get(), oc::SilentSecType::SemiHonest);
+
+  PeqtDebugLog("single-session triple pool start tag=" + tag_prefix);
+  coproto::sync_wait(triple_pool.generateBaseOts(rank, pool_prng, socket));
+  coproto::sync_wait(triple_pool.expand(socket));
+  FlushLocalSocket(socket);
+  PeqtDebugLog("single-session triple pool done tag=" + tag_prefix);
+
+  auto mult_first = triple_pool.mMult.subspan(0, total_triple_blocks);
+  auto mult_second =
+      triple_pool.mMult.subspan(total_triple_blocks, total_triple_blocks);
+  auto add_first = triple_pool.mAdd.subspan(0, total_triple_blocks);
+  auto add_second =
+      triple_pool.mAdd.subspan(total_triple_blocks, total_triple_blocks);
+  auto triple_a = rank == 1 ? mult_first : mult_second;
+  auto triple_b = rank == 1 ? add_first : add_second;
+  auto triple_c = rank == 1 ? mult_second : mult_first;
+  auto triple_d = rank == 1 ? add_second : add_first;
+
+  std::vector<uint8_t> eq_share(n, 0);
+  size_t triple_offset = 0;
+  for (size_t batch_idx = 0, offset = 0; offset < n;
+       ++batch_idx, offset += batch_items) {
+    const size_t batch_n = std::min(batch_items, n - offset);
+    const size_t batch_triple_blocks =
+        oc::divCeil(batch_n, static_cast<size_t>(128)) *
+        cir.mNonlinearGateCount;
+    auto input = MakeInputMatrix(my_vec.data() + offset, batch_n, bit_width);
+
+    volePSI::Gmw gmw;
+    const uint128_t seed_u128 = yacl::crypto::FastRandU128();
+    gmw.init(batch_n, cir, gmw_threads, rank,
+             oc::block(static_cast<uint64_t>(seed_u128),
+                       static_cast<uint64_t>(seed_u128 >> 64)),
+             oc::SilentSecType::SemiHonest);
+    gmw.setInput(0, input);
+    gmw.setTriples(
+        triple_a.subspan(triple_offset, batch_triple_blocks),
+        triple_b.subspan(triple_offset, batch_triple_blocks),
+        triple_c.subspan(triple_offset, batch_triple_blocks),
+        triple_d.subspan(triple_offset, batch_triple_blocks));
+
+    PeqtDebugLog("single-session batch run start tag=" + tag_prefix +
+                 ", batch_idx=" + std::to_string(batch_idx));
+    coproto::sync_wait(gmw.run(socket));
+
+    volePSI::Matrix<volePSI::u8> out;
+    out.resize(batch_n, 1);
+    gmw.getOutput(0, out);
+    for (size_t i = 0; i < batch_n; ++i) {
+      eq_share[offset + i] = static_cast<uint8_t>(out[i][0] & 1U);
+    }
+    triple_offset += batch_triple_blocks;
+    PeqtDebugLog("single-session batch run done tag=" + tag_prefix +
+                 ", batch_idx=" + std::to_string(batch_idx));
+  }
+
+  FlushLocalSocket(socket);
+  local_comm_stats::Record(rank, socket);
+  return eq_share;
+}
+
 inline std::vector<uint8_t> EqU128Vec2PCPreRot(
     const std::shared_ptr<yacl::link::Context>& ctx, int rank,
     const std::vector<uint128_t>& my_vec, size_t bit_width,
@@ -358,6 +445,13 @@ inline std::vector<uint8_t> EqU128Vec2PCPreRot(
         << ", parallel_batches=" << parallel_batches
         << ", gmw_threads=" << gmw_threads;
     PeqtDebugLog(oss.str());
+  }
+
+  if (parallel_batches == 1) {
+    auto eq_share = EqU128Vec2PCSingleSession(
+        rank, my_vec, bit_width, batch_items, gmw_threads, tag_prefix);
+    PeqtDebugLog("party done tag=" + tag_prefix);
+    return eq_share;
   }
 
   std::vector<uint8_t> eq_share(n, 0);

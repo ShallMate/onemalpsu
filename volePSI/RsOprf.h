@@ -9,6 +9,7 @@
 
 #include "Defines.h"
 #include "Paxos.h"
+#include "RsOprfOkvs.h"
 #include "libOTe/Vole/Silent/SilentVoleSender.h"
 #include "libOTe/Vole/Silent/SilentVoleReceiver.h"
 
@@ -21,7 +22,8 @@ namespace volePSI
         oc::SilentVoleSender<block, block, oc::CoeffCtxGF128> mVoleSender;
         span<block> mB;
         block mD;
-        Baxos mPaxos;
+        RsOprfOkvs mOkvs;
+        RsOprfOkvsBackend mOkvsBackend = RsOprfOkvsBackend::Rr22Baxos;
         bool mMalicious = false;
         block mW;
         u64 mBinSize = 1 << 14;
@@ -48,6 +50,7 @@ namespace volePSI
 
     public:
         bool mMalicious = false;
+        RsOprfOkvsBackend mOkvsBackend = RsOprfOkvsBackend::Rr22Baxos;
         oc::SilentVoleReceiver<block, block, oc::CoeffCtxGF128> mVoleRecver;
         u64 mBinSize = 1 << 14;
         u64 mSsp = 40;

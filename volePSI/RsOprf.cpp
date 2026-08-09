@@ -6,6 +6,7 @@ namespace volePSI
     {
         MC_BEGIN(Proto,this, n, &prng, &chl, numThreads, reducedRounds,
             ws = block{},
+            hashingSeed = block{},
             hBuff = std::array<u8, 32> {},
             ro = oc::RandomOracle(32),
             pPtr = std::unique_ptr<block[]>{},
@@ -21,7 +22,8 @@ namespace volePSI
         setTimePoint("RsOprfSender::send-begin");
         ws = prng.get();
 
-        mPaxos.init(n, mBinSize, 3, mSsp, PaxosParam::GF128, oc::ZeroBlock);
+        mOkvs.mBackend = mOkvsBackend;
+        mOkvs.init(n, mBinSize, 3, mSsp, PaxosParam::GF128, oc::ZeroBlock);
 
         mD = prng.get();
 
@@ -42,7 +44,8 @@ namespace volePSI
         fu = genVole(prng, fork, reducedRounds)
             | macoro::make_eager();
 
-        MC_AWAIT(chl.recv(mPaxos.mSeed));
+        MC_AWAIT(chl.recv(hashingSeed));
+        mOkvs.setSeed(hashingSeed);
         setTimePoint("RsOprfSender::recv-seed");
         MC_AWAIT(fu);
         mB = mVoleSender.mB;
@@ -59,8 +62,8 @@ namespace volePSI
             setTimePoint("RsOprfSender::recv-mal");
         }
 
-        pPtr.reset(new block[mPaxos.size()]);
-        pp = span<block>(pPtr.get(), mPaxos.size());
+        pPtr.reset(new block[mOkvs.size()]);
+        pp = span<block>(pPtr.get(), mOkvs.size());
 
         setTimePoint("RsOprfSender::alloc ");
 
@@ -160,7 +163,7 @@ namespace volePSI
     {
         setTimePoint("RsOprfSender::eval-begin");
 
-        mPaxos.decode<block>(val, output, mB, numThreads);
+        mOkvs.decode(val, output, mB, numThreads);
 
         setTimePoint("RsOprfSender::eval-decode");
 
@@ -254,14 +257,14 @@ namespace volePSI
         if (reduceRounds)
         {
             mVoleSender.configure(
-                mPaxos.size(),
+                mOkvs.size(),
                 mMalicious ? oc::SilentSecType::Malicious : oc::SilentSecType::SemiHonest,
                 oc::DefaultMultType,
                 oc::SilentBaseType::Base,
                 oc::SdNoiseDistribution::Regular,
                 128);
         }
-        return mVoleSender.silentSendInplace(mD, mPaxos.size(), prng, chl);
+        return mVoleSender.silentSendInplace(mD, mOkvs.size(), prng, chl);
     }
 
     struct UninitVec : span<block>
@@ -283,7 +286,7 @@ namespace volePSI
             wr = block{},
             ws = block{},
             Hws = std::array<u8, 32> {},
-            paxos = Baxos{},
+            okvs = RsOprfOkvs{},
             hPtr = std::unique_ptr<block[]>{},
             h = span<block>{},
             p = std::move(UninitVec{}),
@@ -293,6 +296,8 @@ namespace volePSI
             c = span<block>{},
             fu = std::move(macoro::eager_task<void>{}),
             ii = u64{},
+            encoded = bool{},
+            attempt = u64{},
             fork = Socket{}
         );
 
@@ -302,7 +307,34 @@ namespace volePSI
             throw RTE_LOC;
 
         hashingSeed = prng.get(), wr = prng.get();
-        paxos.init(values.size(), mBinSize, 3, mSsp, PaxosParam::GF128, hashingSeed);
+        okvs.mBackend = mOkvsBackend;
+        okvs.init(values.size(), mBinSize, 3, mSsp, PaxosParam::GF128, hashingSeed);
+
+        if (mOkvsBackend == RsOprfOkvsBackend::Bpsy23BandOkvs)
+        {
+            hPtr.reset(new block[values.size()]);
+            h = span<block>(hPtr.get(), values.size());
+            oc::mAesFixedKey.hashBlocks(values, h);
+            setTimePoint("RsOprfReceiver::receive-hash");
+
+            p.resize(okvs.size());
+            setTimePoint("RsOprfReceiver::receive-alloc");
+
+            encoded = false;
+            for (attempt = 0; attempt < 32 && !encoded; ++attempt)
+            {
+                if (attempt)
+                {
+                    hashingSeed = prng.get();
+                    okvs.init(values.size(), mBinSize, 3, mSsp,
+                              PaxosParam::GF128, hashingSeed);
+                }
+                encoded = okvs.solve(values, h, p, numThreads);
+            }
+            if (!encoded)
+                throw RTE_LOC;
+            setTimePoint("RsOprfReceiver::receive-solve");
+        }
 
         MC_AWAIT(chl.send(std::move(hashingSeed)));
 
@@ -316,26 +348,24 @@ namespace volePSI
             mVoleRecver.setTimer(*mTimer);
 
         fork = chl.fork();
-        fu = genVole(paxos.size(), prng, fork, reducedRounds)
+        fu = genVole(okvs.size(), prng, fork, reducedRounds)
             | macoro::make_eager();
 
 
 
-        hPtr.reset(new block[values.size()]);
-        h = span<block>(hPtr.get(), values.size());
+        if (mOkvsBackend == RsOprfOkvsBackend::Rr22Baxos)
+        {
+            hPtr.reset(new block[values.size()]);
+            h = span<block>(hPtr.get(), values.size());
+            oc::mAesFixedKey.hashBlocks(values, h);
+            setTimePoint("RsOprfReceiver::receive-hash");
 
-        oc::mAesFixedKey.hashBlocks(values, h);
-        setTimePoint("RsOprfReceiver::receive-hash");
+            p.resize(okvs.size());
+            setTimePoint("RsOprfReceiver::receive-alloc");
 
-        
-        
-
-        p.resize(paxos.size());
-
-        setTimePoint("RsOprfReceiver::receive-alloc");
-
-        paxos.solve<block>(values, h, p, nullptr, numThreads);
-        setTimePoint("RsOprfReceiver::receive-solve");
+            okvs.solve(values, h, p, numThreads);
+            setTimePoint("RsOprfReceiver::receive-solve");
+        }
         MC_AWAIT(fu);
 
         
@@ -433,7 +463,7 @@ namespace volePSI
 
         }
 
-        paxos.decode<block>(values, outputs, a, numThreads);
+        okvs.decode(values, outputs, a, numThreads);
 
         setTimePoint("RsOprfReceiver::receive-decode");
 

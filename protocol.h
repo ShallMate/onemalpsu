@@ -52,8 +52,10 @@ struct ProtocolOptions {
   SecurityProfile security_profile = SecurityProfile::kSemiHonest;
   SsoprfBackend ssoprf_backend = SsoprfBackend::kAprr24Raw;
   PeqtBackend peqt_backend = PeqtBackend::kSemiHonestGmw;
+  size_t indexed_equality_tag_bits = 64;
   std::string ssoprf_address;
   std::string oprf_address;
+  std::string equality_oprf_address;
   std::string ote_address;
 };
 

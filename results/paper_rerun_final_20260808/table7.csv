@@ -1,0 +1,10 @@
+variant,protocol,security,okvs,log_n,network,sweep,sweep_value,bandwidth_mbps,rtt_ms,loss_pct,time_s,communication_mb
+Card-secret-sharing,pso_secret_share,semi-honest,RR22,12,lan,profile,lan,0,0,0,0.0388497,1.70891
+Card-secret-sharing,pso_secret_share,semi-honest,RR22,12,wan200,profile,wan200,200,20,0,0.833832,
+Card-secret-sharing,pso_secret_share,semi-honest,RR22,12,wan100,profile,wan100,100,20,0,0.89291,
+Card-secret-sharing,pso_secret_share,semi-honest,RR22,16,lan,profile,lan,0,0,0,0.201323,22.1268
+Card-secret-sharing,pso_secret_share,semi-honest,RR22,16,wan200,profile,wan200,200,20,0,2.03298,
+Card-secret-sharing,pso_secret_share,semi-honest,RR22,16,wan100,profile,wan100,100,20,0,2.91842,
+Card-secret-sharing,pso_secret_share,semi-honest,RR22,20,lan,profile,lan,0,0,0,2.95716,347.051
+Card-secret-sharing,pso_secret_share,semi-honest,RR22,20,wan200,profile,wan200,200,20,0,18.407,
+Card-secret-sharing,pso_secret_share,semi-honest,RR22,20,wan100,profile,wan100,100,20,0,32.7015,

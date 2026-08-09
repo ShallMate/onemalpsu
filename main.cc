@@ -30,6 +30,7 @@ constexpr char kRank0Address[] = "127.0.0.1:13001";
 constexpr char kRank1Address[] = "127.0.0.1:13002";
 constexpr char kSsoprfAddress[] = "127.0.0.1:13003";
 constexpr char kOprfAddress[] = "127.0.0.1:13004";
+constexpr char kEqualityOprfAddress[] = "127.0.0.1:13005";
 constexpr char kOteAddress[] = "127.0.0.1:13006";
 constexpr char kDemoSsmqrpmtShareTag[] = "onemalpsu_demo_ssmqrpmt_share";
 constexpr char kDemoPsoSecretShareTag[] = "onemalpsu_demo_pso_secret_share";
@@ -52,6 +53,7 @@ struct DemoConfig {
   size_t receiver_size = kDefaultReceiverSize;
   size_t party_threads = kDefaultPartyThreads;
   size_t intersection = kDefaultIntersection;
+  size_t indexed_equality_tag_bits = 64;
   examples::onemalpsu::OteBackend ote_backend =
       examples::onemalpsu::OteBackend::kSilent;
   examples::onemalpsu::OkvsBackend okvs_backend =
@@ -276,6 +278,18 @@ DemoConfig ParseDemoConfig(int argc, char** argv) {
       config.party_threads = ParseSizeValue(
           std::string("--party-threads=") + argv[++i], "--party-threads=");
       continue;
+    } else if (arg.rfind("--equality-tag-bits=", 0) == 0) {
+      config.indexed_equality_tag_bits =
+          ParseSizeValue(arg, "--equality-tag-bits=");
+      continue;
+    } else if (arg == "--equality-tag-bits") {
+      if (i + 1 >= argc) {
+        throw std::invalid_argument("missing value for --equality-tag-bits");
+      }
+      config.indexed_equality_tag_bits = ParseSizeValue(
+          std::string("--equality-tag-bits=") + argv[++i],
+          "--equality-tag-bits=");
+      continue;
     } else {
       value = arg;
     }
@@ -339,6 +353,10 @@ DemoConfig ParseDemoConfig(int argc, char** argv) {
   }
   if (config.party_threads == 0) {
     throw std::invalid_argument("party_threads must be positive");
+  }
+  if (config.indexed_equality_tag_bits != 64 &&
+      config.indexed_equality_tag_bits != 80) {
+    throw std::invalid_argument("equality tag width must be 64 or 80 bits");
   }
   config.intersection = std::min(
       kDefaultIntersection, std::min(config.sender_size, config.receiver_size));
@@ -480,9 +498,13 @@ void PrintPsuSenderSummary(const examples::onemalpsu::PsuResult& result) {
   const bool is_semi_honest =
       result.security_profile ==
       examples::onemalpsu::SecurityProfile::kSemiHonest;
+  const bool is_prototype =
+      result.security_profile ==
+      examples::onemalpsu::SecurityProfile::kMaliciousSenderPrototype;
   std::cout
       << (is_semi_honest ? "Semi-honest PSU sender finished"
-                         : "Malicious-sender PSU prototype finished")
+          : is_prototype ? "Malicious-sender PSU prototype finished"
+                         : "Malicious-sender PSU sender finished")
             << ", total_time_s=" << result.total_time_s
             << ", total_comm_mb=" << BytesToMB(result.total_bytes)
             << ", |X|=" << gConfig.sender_size
@@ -526,9 +548,13 @@ void PrintPsuReceiverSummary(const examples::onemalpsu::PsuResult& result) {
   const bool is_semi_honest =
       result.security_profile ==
       examples::onemalpsu::SecurityProfile::kSemiHonest;
+  const bool is_prototype =
+      result.security_profile ==
+      examples::onemalpsu::SecurityProfile::kMaliciousSenderPrototype;
   std::cout
       << (is_semi_honest ? "Semi-honest PSU receiver finished"
-                         : "Malicious-sender PSU prototype finished")
+          : is_prototype ? "Malicious-sender PSU prototype finished"
+                         : "Malicious-sender PSU receiver finished")
             << ", total_time_s=" << result.total_time_s
             << ", total_comm_mb=" << BytesToMB(result.total_bytes)
             << ", |X|=" << gConfig.sender_size
@@ -795,6 +821,7 @@ int main(int argc, char** argv) {
     options.okvs_backend = gConfig.okvs_backend;
     options.party_threads = gConfig.party_threads;
     options.ote_backend = gConfig.ote_backend;
+    options.indexed_equality_tag_bits = gConfig.indexed_equality_tag_bits;
     if (gConfig.security_profile_explicit) {
       options.security_profile = gConfig.security_profile;
     } else if (protocol == DemoProtocol::kPsu ||
@@ -817,6 +844,7 @@ int main(int argc, char** argv) {
     }
     options.ssoprf_address = kSsoprfAddress;
     options.oprf_address = kOprfAddress;
+    options.equality_oprf_address = kEqualityOprfAddress;
     options.ote_address = kOteAddress;
 
     std::cout << "onemalpsu role=" << kRoleName << ", rank=" << kRoleRank
@@ -834,7 +862,9 @@ int main(int argc, char** argv) {
               << examples::onemalpsu::SecurityProfileName(
                      options.security_profile)
               << ", silent_code="
-              << examples::onemalpsu::SilentCompressionCodeName();
+              << examples::onemalpsu::SilentCompressionCodeName()
+              << ", equality_tag_bits="
+              << options.indexed_equality_tag_bits;
     if (protocol == DemoProtocol::kPsu || protocol == DemoProtocol::kPsuEqote) {
       std::cout << ", ote_backend="
                 << examples::onemalpsu::OteBackendName(gConfig.ote_backend);

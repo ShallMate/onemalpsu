@@ -19,6 +19,7 @@
 
 #include "examples/onemalpsu/coproto_asio_globals.h"
 #include "examples/onemalpsu/aprr24_stages.h"
+#include "examples/onemalpsu/checked_aprr24/checked_backend.h"
 #include "examples/onemalpsu/securejoin_oc_compat.h"
 #include "yacl/base/exception.h"
 #include "yacl/base/int128.h"
@@ -203,7 +204,8 @@ inline SsoprfSocket ConnectSsoprfSocket(const std::string& address,
 
 inline size_t RunSsoprfReceiverRoleSingleInto(
     const uint128_t* xs, size_t input_size, uint128_t* out_share,
-    const std::string& address, size_t num_threads = 1, bool server = false) {
+    const std::string& address, size_t num_threads = 1, bool server = false,
+    bool checked = false) {
   const u64 n = static_cast<u64>(input_size);
   const u64 nt = static_cast<u64>(std::max<size_t>(1, num_threads));
   const u64 log_batch = 18;
@@ -227,6 +229,7 @@ inline size_t RunSsoprfReceiverRoleSingleInto(
   sock.setExecutor(pool);
 
   PRNG prng_x(U128ToBlock(yacl::crypto::FastRandU128()));
+  PRNG checked_prng(prng_x.get<block>());
   std::vector<block> inputs(n);
   std::memcpy(inputs.data(), xs, input_size * sizeof(uint128_t));
   std::vector<block> share_x(n);
@@ -248,9 +251,30 @@ inline size_t RunSsoprfReceiverRoleSingleInto(
                   secJoin::AltModPrfInputMode::ReceiverOnly, {}, sk);
 
     SsoprfDebugLog("receiver single evaluate start address=" + address);
+    aprr24::ReceiverCorrelationOverrides overrides;
+    if (checked) {
+      overrides.input_correlation =
+          [&](const aprr24::F3ShareMatrix& expanded,
+              aprr24::F3ShareMatrix& output_lsb,
+              aprr24::F3ShareMatrix& output_msb,
+              coproto::Socket& stage_socket) -> macoro::task<> {
+        co_await checked_aprr24::ReceiverInputCorrection(
+            receiver, inputs, expanded, output_lsb, output_msb, checked_prng,
+            stage_socket);
+      };
+      overrides.modulus_conversion =
+          [&](const aprr24::F3ShareMatrix& input_lsb,
+              const aprr24::F3ShareMatrix& input_msb,
+              oc::Matrix<oc::block>& output,
+              coproto::Socket& stage_socket) -> macoro::task<> {
+        co_await checked_aprr24::ReceiverCommittedModulusConversion(
+            receiver, input_lsb, input_msb, input_size, output, checked_prng,
+            stage_socket);
+      };
+    }
     co_await macoro::when_all_ready(
         ole1.start(), aprr24::EvaluateReceiverOnlyInputStages(
-                          receiver, inputs, share_x, sock));
+                          receiver, inputs, share_x, sock, overrides));
     SsoprfDebugLog("receiver single evaluate done address=" + address);
     co_return;
   };
@@ -277,14 +301,15 @@ inline size_t RunSsoprfReceiverRoleSingleInto(
 
 inline SsoprfResult RunSsoprfReceiverRoleSingle(
     const std::vector<uint128_t>& xs, const std::string& address,
-    size_t num_threads = 1, bool server = false) {
+    size_t num_threads = 1, bool server = false, bool checked = false) {
   SsoprfResult result;
   result.share.assign(xs.size(), 0);
   if (xs.empty()) {
     return result;
   }
   result.bytes = RunSsoprfReceiverRoleSingleInto(
-      xs.data(), xs.size(), result.share.data(), address, num_threads, server);
+      xs.data(), xs.size(), result.share.data(), address, num_threads, server,
+      checked);
   return result;
 }
 
@@ -293,7 +318,8 @@ inline size_t RunSsoprfSenderRoleSingleInto(size_t input_size,
                                             uint128_t* out_share,
                                             const std::string& address,
                                             size_t num_threads = 1,
-                                            bool server = true) {
+                                            bool server = true,
+                                            bool checked = false) {
   const u64 n = static_cast<u64>(input_size);
   const u64 nt = static_cast<u64>(std::max<size_t>(1, num_threads));
   const u64 log_batch = 18;
@@ -317,6 +343,7 @@ inline size_t RunSsoprfSenderRoleSingleInto(size_t input_size,
   sock.setExecutor(pool);
 
   PRNG prng_k(U128ToBlock(yacl::crypto::FastRandU128()));
+  PRNG checked_prng(prng_k.get<block>());
   AltModPrf prf;
   prf.setKey(key);
   std::vector<block> share_k(n);
@@ -342,9 +369,28 @@ inline size_t RunSsoprfSenderRoleSingleInto(size_t input_size,
                 secJoin::AltModPrfInputMode::ReceiverOnly, prf.getKey(), rk);
 
     SsoprfDebugLog("sender single evaluate start address=" + address);
+    aprr24::SenderCorrelationOverrides overrides;
+    if (checked) {
+      overrides.input_correlation =
+          [&](size_t item_count, aprr24::F3ShareMatrix& output_lsb,
+              aprr24::F3ShareMatrix& output_msb,
+              coproto::Socket& stage_socket) -> macoro::task<> {
+        co_await checked_aprr24::SenderInputCorrection(
+            sender, item_count, output_lsb, output_msb, stage_socket);
+      };
+      overrides.modulus_conversion =
+          [&](const aprr24::F3ShareMatrix& input_lsb,
+              const aprr24::F3ShareMatrix& input_msb,
+              oc::Matrix<oc::block>& output,
+              coproto::Socket& stage_socket) -> macoro::task<> {
+        co_await checked_aprr24::SenderCommittedModulusConversion(
+            sender, input_lsb, input_msb, input_size, output, checked_prng,
+            stage_socket);
+      };
+    }
     co_await macoro::when_all_ready(
-        ole0.start(),
-        aprr24::EvaluateSenderOnlyKeyStages(sender, share_k, sock));
+        ole0.start(), aprr24::EvaluateSenderOnlyKeyStages(
+                          sender, share_k, sock, overrides));
     SsoprfDebugLog("sender single evaluate done address=" + address);
     co_return;
   };
@@ -373,21 +419,24 @@ inline SsoprfResult RunSsoprfSenderRoleSingle(size_t input_size,
                                               const AltModPrf::KeyType& key,
                                               const std::string& address,
                                               size_t num_threads = 1,
-                                              bool server = true) {
+                                              bool server = true,
+                                              bool checked = false) {
   SsoprfResult result;
   result.share.assign(input_size, 0);
   if (input_size == 0) {
     return result;
   }
   result.bytes = RunSsoprfSenderRoleSingleInto(
-      input_size, key, result.share.data(), address, num_threads, server);
+      input_size, key, result.share.data(), address, num_threads, server,
+      checked);
   return result;
 }
 
 inline SsoprfResult RunSsoprfReceiverRole(const std::vector<uint128_t>& xs,
                                           const std::string& address,
                                           size_t num_threads = 1,
-                                          bool server = false) {
+                                          bool server = false,
+                                          bool checked = false) {
   {
     std::ostringstream oss;
     oss << "receiver start address=" << address << ", n=" << xs.size()
@@ -396,14 +445,16 @@ inline SsoprfResult RunSsoprfReceiverRole(const std::vector<uint128_t>& xs,
     SsoprfDebugLog(oss.str());
   }
   return RunSsoprfReceiverRoleSingle(xs, address,
-                                     std::max<size_t>(1, num_threads), server);
+                                     std::max<size_t>(1, num_threads), server,
+                                     checked);
 }
 
 inline SsoprfResult RunSsoprfSenderRole(size_t input_size,
                                         const AltModPrf::KeyType& key,
                                         const std::string& address,
                                         size_t num_threads = 1,
-                                        bool server = true) {
+                                        bool server = true,
+                                        bool checked = false) {
   {
     std::ostringstream oss;
     oss << "sender start address=" << address << ", n=" << input_size
@@ -412,7 +463,8 @@ inline SsoprfResult RunSsoprfSenderRole(size_t input_size,
     SsoprfDebugLog(oss.str());
   }
   return RunSsoprfSenderRoleSingle(input_size, key, address,
-                                   std::max<size_t>(1, num_threads), server);
+                                   std::max<size_t>(1, num_threads), server,
+                                   checked);
 }
 
 }  

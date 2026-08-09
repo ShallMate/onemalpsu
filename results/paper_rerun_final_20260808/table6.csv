@@ -1,0 +1,10 @@
+variant,protocol,security,okvs,log_n,network,sweep,sweep_value,bandwidth_mbps,rtt_ms,loss_pct,time_s,communication_mb
+Card-sum,pso_cardsum,semi-honest,RR22,12,lan,profile,lan,0,0,0,0.0392859,1.70894
+Card-sum,pso_cardsum,semi-honest,RR22,12,wan200,profile,wan200,200,20,0,0.849686,
+Card-sum,pso_cardsum,semi-honest,RR22,12,wan100,profile,wan100,100,20,0,0.902723,
+Card-sum,pso_cardsum,semi-honest,RR22,16,lan,profile,lan,0,0,0,0.202275,22.1269
+Card-sum,pso_cardsum,semi-honest,RR22,16,wan200,profile,wan200,200,20,0,2.04847,
+Card-sum,pso_cardsum,semi-honest,RR22,16,wan100,profile,wan100,100,20,0,2.9374,
+Card-sum,pso_cardsum,semi-honest,RR22,20,lan,profile,lan,0,0,0,2.99793,347.051
+Card-sum,pso_cardsum,semi-honest,RR22,20,wan200,profile,wan200,200,20,0,18.5471,
+Card-sum,pso_cardsum,semi-honest,RR22,20,wan100,profile,wan100,100,20,0,32.8017,

@@ -23,6 +23,7 @@
 #include "examples/onemalpsu/okvs/baxos.h"
 #include "examples/onemalpsu/bandokvs/band_okvs.h"
 #include "examples/onemalpsu/debug_logging.h"
+#include "examples/onemalpsu/indexed_oprf_equality.h"
 #include "examples/onemalpsu/local_comm_stats.h"
 #include "examples/onemalpsu/oprf.h"
 #include "examples/onemalpsu/ote.h"
@@ -257,10 +258,10 @@ ProtocolOptions NormalizeOptions(ProtocolOptions options) {
                 PeqtBackend::kOneSidedAuthenticatedGmw,
         "malicious-sender profile requires checked APRR24 SSOPRF and "
         "one-sided authenticated GMW");
-    YACL_THROW("the checked APRR24 SSOPRF backend is not implemented yet");
+    return options;
   }
   YACL_ENFORCE(options.ssoprf_backend == SsoprfBackend::kAprr24Raw,
-               "only the raw APRR24 SSOPRF backend is currently available");
+               "non-formal profiles use the raw APRR24 SSOPRF backend");
   if (options.security_profile == SecurityProfile::kSemiHonest) {
     YACL_ENFORCE(options.peqt_backend == PeqtBackend::kSemiHonestGmw,
                  "semi-honest profile requires the semi-honest GMW backend");
@@ -281,6 +282,9 @@ ProtocolOptions NormalizePsuOptions(ProtocolOptions options) {
                "ssoprf_address must not be empty");
   YACL_ENFORCE(!options.oprf_address.empty(),
                "oprf_address must not be empty");
+  YACL_ENFORCE(options.indexed_equality_tag_bits == 64 ||
+                   options.indexed_equality_tag_bits == 80,
+               "indexed equality tags must be 64 or 80 bits");
   if (options.ote_backend == OteBackend::kSilent) {
     YACL_ENFORCE(!options.ote_address.empty(),
                  "ote_address must not be empty when silent OTE is enabled");
@@ -288,12 +292,24 @@ ProtocolOptions NormalizePsuOptions(ProtocolOptions options) {
   return options;
 }
 
-void EnforceMaliciousPrototypeProfile(const ProtocolOptions& options) {
+bool UseIndexedPsuEquality(const ProtocolOptions& options,
+                           peqt::EqualityOutputMode output_mode) {
+  static_cast<void>(options);
+  static_cast<void>(output_mode);
+  return true;
+}
+
+oprf::OkvsBackend ToOprfOkvsBackend(OkvsBackend backend) {
+  return backend == OkvsBackend::kBandOkvs
+             ? oprf::OkvsBackend::Bpsy23BandOkvs
+             : oprf::OkvsBackend::Rr22Baxos;
+}
+
+void EnforceMaliciousProfile(const ProtocolOptions& options) {
   YACL_ENFORCE(
-      options.security_profile ==
-          SecurityProfile::kMaliciousSenderPrototype,
-      "psu/psu_eqote currently expose the malicious-sender protocol shape "
-      "only as an unchecked prototype; select malicious-sender-prototype");
+      options.security_profile == SecurityProfile::kMaliciousSenderPrototype ||
+          options.security_profile == SecurityProfile::kMaliciousSender,
+      "psu/psu_eqote require a malicious-sender security profile");
 }
 
 void EnforceSemiHonestProfile(const ProtocolOptions& options) {
@@ -513,7 +529,9 @@ LocalMembershipShareState RunLinearSsmqrpmtSenderCore(
   ProtocolDebugLog(ctx, "protocol", "sender ssoprf start");
   const auto ssoprf_begin = std::chrono::steady_clock::now();
   auto ssoprf = RunSsoprfReceiverRole(sender_set, options.ssoprf_address,
-                                      options.party_threads, false);
+                                      options.party_threads, false,
+                                      options.ssoprf_backend ==
+                                          SsoprfBackend::kAprr24OneSidedChecked);
   const auto ssoprf_end = std::chrono::steady_clock::now();
   const double ssoprf_time_s =
       std::chrono::duration<double>(ssoprf_end - ssoprf_begin).count();
@@ -524,20 +542,20 @@ LocalMembershipShareState RunLinearSsmqrpmtSenderCore(
     ProtocolDebugLog(ctx, "protocol", oss.str());
   }
 
+  const bool indexed_equality = UseIndexedPsuEquality(options, output_mode);
   const size_t peqt_width_bits =
-      PeqtWidthBits(sender_set.size(), options.statistical_security);
+      indexed_equality
+          ? options.indexed_equality_tag_bits
+          : PeqtWidthBits(sender_set.size(), options.statistical_security);
   if (receiver_size == 0) {
     ProtocolDebugLog(ctx, "protocol",
                      "sender skip okvs/peqt for empty receiver set");
-    return LocalMembershipShareState{ZeroMembership(sender_set.size()),
-                                     std::move(ssoprf.share),
-                                     {},
-                                     false,
-                                     ssoprf.bytes,
-                                     ssoprf_time_s,
-                                     options.party_threads,
-                                     peqt_width_bits,
-                                     options.okvs_backend};
+    return LocalMembershipShareState{
+        ZeroMembership(sender_set.size()), std::move(ssoprf.share), {}, false,
+        ssoprf.bytes, ssoprf_time_s, options.party_threads, peqt_width_bits,
+        options.okvs_backend,
+        indexed_equality &&
+            output_mode == peqt::EqualityOutputMode::kOpenToP2};
   }
 
   std::vector<uint128_t> decoded(sender_set.size(), 0);
@@ -596,13 +614,38 @@ LocalMembershipShareState RunLinearSsmqrpmtSenderCore(
   }
 
   ProtocolDebugLog(ctx, "protocol", "sender peqt start");
-  auto membership_share =
-      options.peqt_backend == PeqtBackend::kOneSidedAuthenticatedGmw
-          ? peqt::RunOneSidedAuthenticatedGmw(
-                ctx, decoded, peqt_width_bits, options.party_threads,
-                output_mode)
-          : peqt::RunSemiHonestGmw(ctx, decoded, peqt_width_bits,
-                                   options.party_threads);
+  std::vector<uint8_t> membership_share;
+  if (indexed_equality) {
+    if (output_mode == peqt::EqualityOutputMode::kOpenToP2) {
+      YACL_ENFORCE(!options.equality_oprf_address.empty(),
+                   "equality_oprf_address must not be empty for open PEQT");
+      indexed_oprf_equality::RunP1(
+          ctx, decoded, options.equality_oprf_address,
+          options.indexed_equality_tag_bits,
+          ToOprfOkvsBackend(options.okvs_backend));
+      membership_share.assign(decoded.size(), 0);
+    } else {
+      auto equality = indexed_oprf_equality::RunSharedP1(
+          ctx, decoded, options.indexed_equality_tag_bits);
+      membership_share =
+          options.peqt_backend == PeqtBackend::kOneSidedAuthenticatedGmw
+              ? peqt::RunOneSidedAuthenticatedGmw(
+                    ctx, equality.local_tags,
+                    options.indexed_equality_tag_bits, options.party_threads,
+                    peqt::EqualityOutputMode::kXorShared)
+              : peqt::RunSemiHonestGmw(
+                    ctx, equality.local_tags,
+                    options.indexed_equality_tag_bits, options.party_threads);
+    }
+  } else {
+    membership_share =
+        options.peqt_backend == PeqtBackend::kOneSidedAuthenticatedGmw
+            ? peqt::RunOneSidedAuthenticatedGmw(
+                  ctx, decoded, peqt_width_bits, options.party_threads,
+                  output_mode)
+            : peqt::RunSemiHonestGmw(ctx, decoded, peqt_width_bits,
+                                     options.party_threads);
+  }
   ProtocolDebugLog(ctx, "protocol", "sender peqt done");
 
   return LocalMembershipShareState{std::move(membership_share),
@@ -614,10 +657,13 @@ LocalMembershipShareState RunLinearSsmqrpmtSenderCore(
                                    options.party_threads,
                                    peqt_width_bits,
                                    options.okvs_backend,
-                                   options.peqt_backend ==
-                                           PeqtBackend::kOneSidedAuthenticatedGmw &&
-                                       output_mode ==
-                                           peqt::EqualityOutputMode::kOpenToP2};
+                                   (indexed_equality &&
+                                    output_mode ==
+                                        peqt::EqualityOutputMode::kOpenToP2) ||
+                                       (options.peqt_backend ==
+                                            PeqtBackend::kOneSidedAuthenticatedGmw &&
+                                        output_mode ==
+                                            peqt::EqualityOutputMode::kOpenToP2)};
 }
 LocalMembershipShareState RunLinearSsmqrpmtReceiverCore(
     const std::shared_ptr<yacl::link::Context>& ctx, size_t sender_size,
@@ -639,7 +685,9 @@ LocalMembershipShareState RunLinearSsmqrpmtReceiverCore(
   const auto ssoprf_begin = std::chrono::steady_clock::now();
   auto ssoprf = RunSsoprfSenderRole(sender_size, ssoprf_key,
                                     options.ssoprf_address,
-                                    options.party_threads, true);
+                                    options.party_threads, true,
+                                    options.ssoprf_backend ==
+                                        SsoprfBackend::kAprr24OneSidedChecked);
   const auto ssoprf_end = std::chrono::steady_clock::now();
   const double ssoprf_time_s =
       std::chrono::duration<double>(ssoprf_end - ssoprf_begin).count();
@@ -650,20 +698,20 @@ LocalMembershipShareState RunLinearSsmqrpmtReceiverCore(
     ProtocolDebugLog(ctx, "protocol", oss.str());
   }
 
+  const bool indexed_equality = UseIndexedPsuEquality(options, output_mode);
   const size_t peqt_width_bits =
-      PeqtWidthBits(sender_size, options.statistical_security);
+      indexed_equality
+          ? options.indexed_equality_tag_bits
+          : PeqtWidthBits(sender_size, options.statistical_security);
   if (receiver_set.empty()) {
     ProtocolDebugLog(ctx, "protocol",
                      "receiver skip okvs/peqt for empty receiver set");
-    return LocalMembershipShareState{ZeroMembership(sender_size),
-                                     std::move(ssoprf.share),
-                                     ssoprf_key,
-                                     true,
-                                     ssoprf.bytes,
-                                     ssoprf_time_s,
-                                     options.party_threads,
-                                     peqt_width_bits,
-                                     options.okvs_backend};
+    return LocalMembershipShareState{
+        ZeroMembership(sender_size), std::move(ssoprf.share), ssoprf_key,
+        true, ssoprf.bytes, ssoprf_time_s, options.party_threads,
+        peqt_width_bits, options.okvs_backend,
+        indexed_equality &&
+            output_mode == peqt::EqualityOutputMode::kOpenToP2};
   }
 
   {
@@ -750,13 +798,38 @@ LocalMembershipShareState RunLinearSsmqrpmtReceiverCore(
   }
 
   ProtocolDebugLog(ctx, "protocol", "receiver peqt start");
-  auto membership_share =
-      options.peqt_backend == PeqtBackend::kOneSidedAuthenticatedGmw
-          ? peqt::RunOneSidedAuthenticatedGmw(
-                ctx, ssoprf.share, peqt_width_bits, options.party_threads,
-                output_mode)
-          : peqt::RunSemiHonestGmw(ctx, ssoprf.share, peqt_width_bits,
-                                   options.party_threads);
+  std::vector<uint8_t> membership_share;
+  if (indexed_equality) {
+    if (output_mode == peqt::EqualityOutputMode::kOpenToP2) {
+      YACL_ENFORCE(!options.equality_oprf_address.empty(),
+                   "equality_oprf_address must not be empty for open PEQT");
+      auto equality = indexed_oprf_equality::RunP2(
+          ctx, ssoprf.share, options.equality_oprf_address,
+          options.indexed_equality_tag_bits,
+          ToOprfOkvsBackend(options.okvs_backend));
+      membership_share = std::move(equality.equality);
+    } else {
+      auto equality = indexed_oprf_equality::RunSharedP2(
+          ctx, ssoprf.share, options.indexed_equality_tag_bits);
+      membership_share =
+          options.peqt_backend == PeqtBackend::kOneSidedAuthenticatedGmw
+              ? peqt::RunOneSidedAuthenticatedGmw(
+                    ctx, equality.local_tags,
+                    options.indexed_equality_tag_bits, options.party_threads,
+                    peqt::EqualityOutputMode::kXorShared)
+              : peqt::RunSemiHonestGmw(
+                    ctx, equality.local_tags,
+                    options.indexed_equality_tag_bits, options.party_threads);
+    }
+  } else {
+    membership_share =
+        options.peqt_backend == PeqtBackend::kOneSidedAuthenticatedGmw
+            ? peqt::RunOneSidedAuthenticatedGmw(
+                  ctx, ssoprf.share, peqt_width_bits, options.party_threads,
+                  output_mode)
+            : peqt::RunSemiHonestGmw(ctx, ssoprf.share, peqt_width_bits,
+                                     options.party_threads);
+  }
   ProtocolDebugLog(ctx, "protocol", "receiver peqt done");
 
   return LocalMembershipShareState{std::move(membership_share),
@@ -768,10 +841,13 @@ LocalMembershipShareState RunLinearSsmqrpmtReceiverCore(
                                    options.party_threads,
                                    peqt_width_bits,
                                    options.okvs_backend,
-                                   options.peqt_backend ==
-                                           PeqtBackend::kOneSidedAuthenticatedGmw &&
-                                       output_mode ==
-                                           peqt::EqualityOutputMode::kOpenToP2};
+                                   (indexed_equality &&
+                                    output_mode ==
+                                        peqt::EqualityOutputMode::kOpenToP2) ||
+                                       (options.peqt_backend ==
+                                            PeqtBackend::kOneSidedAuthenticatedGmw &&
+                                        output_mode ==
+                                            peqt::EqualityOutputMode::kOpenToP2)};
 }
 std::optional<ProtocolResult> RunLinearMqrpmtSender(
     const std::shared_ptr<yacl::link::Context>& ctx,
@@ -948,7 +1024,7 @@ std::optional<PsuResult> RunMaliciousPsuSender(
   YACL_ENFORCE(ctx != nullptr, "link context must not be null");
   local_comm_stats::Reset();
   auto options = NormalizePsuOptions(raw_options);
-  EnforceMaliciousPrototypeProfile(options);
+  EnforceMaliciousProfile(options);
   ConfigurePartyThreads(options.party_threads);
   ProtocolDebugLog(ctx, "protocol", "psu sender entry");
 
@@ -966,7 +1042,8 @@ std::optional<PsuResult> RunMaliciousPsuSender(
   ProtocolDebugLog(ctx, "protocol", "psu sender oprf start");
   auto oprf_begin = std::chrono::steady_clock::now();
   auto oprf_result =
-      oprf::RunReceiverRole(ordered_sender_set, options.oprf_address, false);
+      oprf::RunReceiverRole(ordered_sender_set, options.oprf_address, false,
+                            ToOprfOkvsBackend(options.okvs_backend));
   auto oprf_end = std::chrono::steady_clock::now();
   const double oprf_time_s =
       std::chrono::duration<double>(oprf_end - oprf_begin).count();
@@ -1063,7 +1140,7 @@ std::optional<PsuResult> RunMaliciousPsuReceiver(
   YACL_ENFORCE(ctx != nullptr, "link context must not be null");
   local_comm_stats::Reset();
   auto options = NormalizePsuOptions(raw_options);
-  EnforceMaliciousPrototypeProfile(options);
+  EnforceMaliciousProfile(options);
   ConfigurePartyThreads(options.party_threads);
   ProtocolDebugLog(ctx, "protocol", "psu receiver entry");
 
@@ -1080,7 +1157,8 @@ std::optional<PsuResult> RunMaliciousPsuReceiver(
   ProtocolDebugLog(ctx, "protocol", "psu receiver oprf start");
   auto oprf_begin = std::chrono::steady_clock::now();
   auto oprf_state =
-      oprf::RunSenderRole(sender_size, receiver_set, options.oprf_address, true);
+      oprf::RunSenderRole(sender_size, receiver_set, options.oprf_address,
+                          true, ToOprfOkvsBackend(options.okvs_backend));
   auto oprf_end = std::chrono::steady_clock::now();
   const double oprf_time_s =
       std::chrono::duration<double>(oprf_end - oprf_begin).count();
@@ -1210,7 +1288,7 @@ std::optional<PsuResult> RunMaliciousPsuEqoteSender(
   YACL_ENFORCE(ctx != nullptr, "link context must not be null");
   local_comm_stats::Reset();
   auto options = NormalizePsuOptions(raw_options);
-  EnforceMaliciousPrototypeProfile(options);
+  EnforceMaliciousProfile(options);
   ConfigurePartyThreads(options.party_threads);
   ProtocolDebugLog(ctx, "protocol", "psu sender entry");
 
@@ -1228,7 +1306,8 @@ std::optional<PsuResult> RunMaliciousPsuEqoteSender(
   ProtocolDebugLog(ctx, "protocol", "psu sender oprf start");
   auto oprf_begin = std::chrono::steady_clock::now();
   auto oprf_result =
-      oprf::RunReceiverRole(ordered_sender_set, options.oprf_address, false);
+      oprf::RunReceiverRole(ordered_sender_set, options.oprf_address, false,
+                            ToOprfOkvsBackend(options.okvs_backend));
   auto oprf_end = std::chrono::steady_clock::now();
   const double oprf_time_s =
       std::chrono::duration<double>(oprf_end - oprf_begin).count();
@@ -1324,7 +1403,7 @@ std::optional<PsuResult> RunMaliciousPsuEqoteReceiver(
   YACL_ENFORCE(ctx != nullptr, "link context must not be null");
   local_comm_stats::Reset();
   auto options = NormalizePsuOptions(raw_options);
-  EnforceMaliciousPrototypeProfile(options);
+  EnforceMaliciousProfile(options);
   ConfigurePartyThreads(options.party_threads);
   ProtocolDebugLog(ctx, "protocol", "psu receiver entry");
 
@@ -1341,7 +1420,8 @@ std::optional<PsuResult> RunMaliciousPsuEqoteReceiver(
   ProtocolDebugLog(ctx, "protocol", "psu receiver oprf start");
   auto oprf_begin = std::chrono::steady_clock::now();
   auto oprf_state =
-      oprf::RunSenderRole(sender_size, receiver_set, options.oprf_address, true);
+      oprf::RunSenderRole(sender_size, receiver_set, options.oprf_address,
+                          true, ToOprfOkvsBackend(options.okvs_backend));
   auto oprf_end = std::chrono::steady_clock::now();
   const double oprf_time_s =
       std::chrono::duration<double>(oprf_end - oprf_begin).count();

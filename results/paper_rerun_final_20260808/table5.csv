@@ -1,0 +1,10 @@
+variant,protocol,security,okvs,log_n,network,sweep,sweep_value,bandwidth_mbps,rtt_ms,loss_pct,time_s,communication_mb
+PSI,pso_intersection,semi-honest,RR22,12,lan,profile,lan,0,0,0,0.0392434,1.70891
+PSI,pso_intersection,semi-honest,RR22,12,wan200,profile,wan200,200,20,0,0.827919,
+PSI,pso_intersection,semi-honest,RR22,12,wan100,profile,wan100,100,20,0,0.887376,
+PSI,pso_intersection,semi-honest,RR22,16,lan,profile,lan,0,0,0,0.170067,22.1268
+PSI,pso_intersection,semi-honest,RR22,16,wan200,profile,wan200,200,20,0,1.99313,
+PSI,pso_intersection,semi-honest,RR22,16,wan100,profile,wan100,100,20,0,2.88053,
+PSI,pso_intersection,semi-honest,RR22,20,lan,profile,lan,0,0,0,2.46319,347.051
+PSI,pso_intersection,semi-honest,RR22,20,wan200,profile,wan200,200,20,0,17.9099,
+PSI,pso_intersection,semi-honest,RR22,20,wan100,profile,wan100,100,20,0,32.1199,
